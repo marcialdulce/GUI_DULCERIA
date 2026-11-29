@@ -1,0 +1,533 @@
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+from vistas import estilos
+
+COLOR_MARCA = "#C2284E"
+COLOR_FONDO_CARD = "#FFFFFF"
+COLOR_VERDE = "#27AE60"
+COLOR_ROJO = "#C0392B"
+COLOR_AMBAR = "#D68910"
+
+
+class DialogoCargando(tk.Toplevel):
+    """Modal compacto con barra animada que no congela la interfaz."""
+
+    def __init__(self, parent, titulo="Procesando", mensaje="Espere un momento..."):
+        raiz = parent.winfo_toplevel()
+        super().__init__(raiz)
+        self.overrideredirect(True)
+        self.transient(raiz)
+        self.configure(bg=COLOR_MARCA)
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+
+        marco = tk.Frame(self, bg=COLOR_FONDO_CARD, padx=26, pady=22)
+        marco.pack(fill="both", expand=True, padx=2, pady=2)
+
+        tk.Label(
+            marco,
+            text=titulo,
+            font=("Segoe UI", 12, "bold"),
+            fg=COLOR_MARCA,
+            bg=COLOR_FONDO_CARD,
+        ).pack(pady=(0, 6))
+
+        self.lbl_mensaje = tk.Label(
+            marco,
+            text=mensaje,
+            font=("Segoe UI", 10),
+            fg="#4A2E35",
+            bg=COLOR_FONDO_CARD,
+            wraplength=300,
+            justify="center",
+        )
+        self.lbl_mensaje.pack(pady=(0, 14))
+
+        self.barra = ttk.Progressbar(marco, mode="indeterminate", length=280)
+        self.barra.pack(pady=(0, 6))
+        self.barra.start(12)
+
+        tk.Label(
+            marco,
+            text="Conectando con Dulcería Algorrico...",
+            font=("Segoe UI", 8),
+            fg="#888888",
+            bg=COLOR_FONDO_CARD,
+        ).pack()
+
+        self.update_idletasks()
+        ancho = max(350, self.winfo_reqwidth())
+        alto = max(145, self.winfo_reqheight())
+        px = raiz.winfo_rootx() + (raiz.winfo_width() // 2) - (ancho // 2)
+        py = raiz.winfo_rooty() + (raiz.winfo_height() // 2) - (alto // 2)
+        self.geometry(f"{ancho}x{alto}+{max(0, px)}+{max(0, py)}")
+
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def cerrar(self):
+        try:
+            self.barra.stop()
+        except Exception:
+            pass
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        if self.winfo_exists():
+            self.destroy()
+
+
+def ejecutar_con_carga(parent, titulo, mensaje, tarea_fn, min_segundos=0.8):
+    """Ejecuta tarea_fn en segundo plano manteniendo la barra animada visible."""
+    dlg = DialogoCargando(parent, titulo=titulo, mensaje=mensaje)
+    estado = {"resultado": None, "error": None}
+
+    def worker():
+        inicio = time.monotonic()
+        try:
+            estado["resultado"] = tarea_fn()
+        except Exception as exc:
+            estado["error"] = exc
+        finally:
+            transcurrido = time.monotonic() - inicio
+            if transcurrido < min_segundos:
+                time.sleep(min_segundos - transcurrido)
+            try:
+                dlg.after(0, dlg.cerrar)
+            except Exception:
+                pass
+
+    threading.Thread(target=worker, daemon=True).start()
+    parent.winfo_toplevel().wait_window(dlg)
+    return estado["resultado"], estado["error"]
+
+
+class ToastNotificacion(tk.Toplevel):
+    """Aviso discreto en la esquina inferior derecha cuando llega un cierre en tiempo real."""
+
+    def __init__(self, parent, notificacion, on_click=None, duracion_ms=7000):
+        raiz = parent.winfo_toplevel()
+        super().__init__(raiz)
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.on_click = on_click
+
+        estado = str(notificacion.get("estado", "CORRECTO")).upper()
+        if estado == "FALTANTE":
+            color_acento = COLOR_ROJO
+            etiqueta = f"FALTANTE: -${abs(float(notificacion.get('diferencia', 0))):,.2f}"
+        elif estado == "SOBRANTE":
+            color_acento = COLOR_AMBAR
+            etiqueta = f"SOBRANTE: +${abs(float(notificacion.get('diferencia', 0))):,.2f}"
+        else:
+            color_acento = COLOR_VERDE
+            etiqueta = "CORTE CORRECTO ($0.00)"
+
+        self.configure(bg=color_acento)
+        contenedor = tk.Frame(self, bg="#FFFFFF", padx=14, pady=10, cursor="hand2")
+        contenedor.pack(fill="both", expand=True, padx=(6, 2), pady=2)
+
+        lbl1 = tk.Label(
+            contenedor,
+            text="🔔 Nuevo cierre de caja registrado",
+            font=("Segoe UI", 9, "bold"),
+            fg=color_acento,
+            bg="#FFFFFF",
+            anchor="w",
+        )
+        lbl1.pack(fill="x")
+
+        caja = notificacion.get("numero_caja", "N/D")
+        cajero = notificacion.get("nombre_cajero", "Cajero")
+        plat = notificacion.get("plataforma", "Escritorio")
+        lbl2 = tk.Label(
+            contenedor,
+            text=f"{caja} ({plat}) • {cajero}\n{etiqueta} — Clic para abrir",
+            font=("Segoe UI", 9),
+            fg="#333333",
+            bg="#FFFFFF",
+            justify="left",
+            anchor="w",
+        )
+        lbl2.pack(fill="x", pady=(3, 0))
+
+        for w in (contenedor, lbl1, lbl2):
+            w.bind("<Button-1>", self._al_hacer_clic)
+
+        self.update_idletasks()
+        ancho = 330
+        alto = max(84, self.winfo_reqheight())
+        x = raiz.winfo_rootx() + raiz.winfo_width() - ancho - 24
+        y = raiz.winfo_rooty() + raiz.winfo_height() - alto - 28
+        self.geometry(f"{ancho}x{alto}+{max(0, x)}+{max(0, y)}")
+
+        self.after(duracion_ms, self._cerrar_seguro)
+
+    def _al_hacer_clic(self, _event=None):
+        self._cerrar_seguro()
+        if callable(self.on_click):
+            self.on_click()
+
+    def _cerrar_seguro(self):
+        if self.winfo_exists():
+            self.destroy()
+
+
+class VentanaNotificacionesAdmin(tk.Toplevel):
+    """Panel de notificaciones de cierres de caja: al abrir un mensaje desaparece de pendientes."""
+
+    def __init__(self, parent, controlador, on_actualizado=None):
+        raiz = parent.winfo_toplevel()
+        super().__init__(raiz)
+        self.controlador = controlador
+        self.on_actualizado = on_actualizado
+        self.title("Notificaciones de Cierres de Caja")
+        self.configure(bg=estilos.FONDO)
+        self.transient(raiz)
+
+        ancho, alto = 620, 480
+        x = raiz.winfo_rootx() + (raiz.winfo_width() // 2) - (ancho // 2)
+        y = raiz.winfo_rooty() + (raiz.winfo_height() // 2) - (alto // 2)
+        self.geometry(f"{ancho}x{alto}+{max(0, x)}+{max(0, y)}")
+
+        encabezado = tk.Frame(self, bg=COLOR_MARCA, height=52)
+        encabezado.pack(fill="x")
+        encabezado.pack_propagate(False)
+
+        self.lbl_titulo = tk.Label(
+            encabezado,
+            text="🔔 Cierres de Caja Pendientes",
+            font=("Segoe UI", 12, "bold"),
+            fg="#FFFFFF",
+            bg=COLOR_MARCA,
+        )
+        self.lbl_titulo.pack(side="left", padx=16)
+
+        tk.Button(
+            encabezado,
+            text="Actualizar",
+            bg="#F4D03F",
+            fg="#000000",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=4,
+            command=self.cargar_notificaciones,
+        ).pack(side="right", padx=14)
+
+        tk.Label(
+            self,
+            text="Haz clic en un mensaje para revisar el detalle completo del corte. Al abrirlo se marcará como leído.",
+            font=("Segoe UI", 9),
+            fg="#555555",
+            bg=estilos.FONDO,
+        ).pack(fill="x", padx=16, pady=(10, 6))
+
+        contenedor_scroll = tk.Frame(self, bg=estilos.FONDO)
+        contenedor_scroll.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+
+        self.canvas = tk.Canvas(contenedor_scroll, bg=estilos.FONDO, highlightthickness=0)
+        sb = ttk.Scrollbar(contenedor_scroll, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.frame_lista = tk.Frame(self.canvas, bg=estilos.FONDO)
+        self.win_id = self.canvas.create_window((0, 0), window=self.frame_lista, anchor="nw")
+        self.frame_lista.bind(
+            "<Configure>",
+            lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
+        )
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfig(self.win_id, width=e.width),
+        )
+
+        self.cargar_notificaciones()
+
+    def cargar_notificaciones(self):
+        for w in self.frame_lista.winfo_children():
+            w.destroy()
+        tk.Label(
+            self.frame_lista,
+            text="Consultando cierres pendientes...",
+            font=("Segoe UI", 10, "italic"),
+            fg="#666666",
+            bg=estilos.FONDO,
+        ).pack(pady=30)
+
+        def worker():
+            datos = self.controlador.obtener_notificaciones_pendientes()
+            if self.winfo_exists():
+                self.after(0, lambda: self._pintar_lista(datos))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pintar_lista(self, notificaciones):
+        if not self.winfo_exists():
+            return
+        for w in self.frame_lista.winfo_children():
+            w.destroy()
+
+        total = len(notificaciones)
+        self.lbl_titulo.config(text=f"🔔 Cierres de Caja Pendientes ({total})")
+        if callable(self.on_actualizado):
+            self.on_actualizado(total)
+
+        if not notificaciones:
+            tk.Label(
+                self.frame_lista,
+                text="No tienes notificaciones pendientes por revisar.",
+                font=("Segoe UI", 11),
+                fg="#666666",
+                bg=estilos.FONDO,
+            ).pack(pady=50)
+            return
+
+        for notif in notificaciones:
+            self._crear_tarjeta_notif(notif)
+
+    def _crear_tarjeta_notif(self, notif):
+        estado = str(notif.get("estado", "CORRECTO")).upper()
+        dif = float(notif.get("diferencia") or 0.0)
+        if estado == "FALTANTE":
+            color_borde, fondo_badge, txt_badge = COLOR_ROJO, "#FDEDEC", f"⚠ FALTANTE (-${abs(dif):,.2f})"
+        elif estado == "SOBRANTE":
+            color_borde, fondo_badge, txt_badge = COLOR_AMBAR, "#FEF9E7", f"ℹ SOBRANTE (+${abs(dif):,.2f})"
+        else:
+            color_borde, fondo_badge, txt_badge = COLOR_VERDE, "#EAFAF1", "✔ CORRECTO ($0.00)"
+
+        borde = tk.Frame(self.frame_lista, bg=color_borde)
+        borde.pack(fill="x", pady=5, padx=4)
+
+        card = tk.Frame(borde, bg="#FFFFFF", padx=12, pady=10, cursor="hand2")
+        card.pack(fill="x", padx=(5, 1), pady=1)
+
+        fila_top = tk.Frame(card, bg="#FFFFFF")
+        fila_top.pack(fill="x")
+
+        fecha = notif.get("fecha_cierre")
+        fecha_txt = fecha.strftime("%d/%m/%Y %H:%M") if hasattr(fecha, "strftime") else str(fecha or "")
+        titulo_txt = f"{notif.get('numero_caja', 'N/D')}  •  Cajero: {notif.get('nombre_cajero', 'N/D')}  ({notif.get('plataforma', 'Escritorio')})"
+
+        tk.Label(
+            fila_top,
+            text=titulo_txt,
+            font=("Segoe UI", 10, "bold"),
+            fg="#222222",
+            bg="#FFFFFF",
+        ).pack(side="left")
+
+        tk.Label(
+            fila_top,
+            text=txt_badge,
+            font=("Segoe UI", 9, "bold"),
+            fg=color_borde,
+            bg=fondo_badge,
+            padx=8,
+            pady=2,
+        ).pack(side="right")
+
+        fila_bot = tk.Frame(card, bg="#FFFFFF")
+        fila_bot.pack(fill="x", pady=(6, 0))
+
+        tk.Label(
+            fila_bot,
+            text=f"Fondo inicial: ${float(notif.get('monto_inicial', 0)):,.2f}   |   Reportado: ${float(notif.get('monto_real', 0)):,.2f}   |   {fecha_txt}",
+            font=("Segoe UI", 9),
+            fg="#555555",
+            bg="#FFFFFF",
+        ).pack(side="left")
+
+        tk.Button(
+            fila_bot,
+            text="Abrir mensaje",
+            bg=COLOR_MARCA,
+            fg="#FFFFFF",
+            font=("Segoe UI", 8, "bold"),
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+            command=lambda n=notif: self._abrir_detalle_y_desaparecer(n),
+        ).pack(side="right")
+
+    def _abrir_detalle_y_desaparecer(self, notif):
+        # Marca como leída de inmediato para que desaparezca de pendientes al abrirse
+        id_notif = notif["id_notificacion"]
+        threading.Thread(
+            target=self.controlador.marcar_notificacion_leida,
+            args=(id_notif,),
+            daemon=True,
+        ).start()
+
+        detalle = tk.Toplevel(self)
+        detalle.title(f"Detalle de Corte #{notif.get('id_corte_caja', '')}")
+        detalle.configure(bg="#FFFFFF")
+        detalle.transient(self)
+        detalle.grab_set()
+
+        ancho, alto = 440, 390
+        x = self.winfo_rootx() + (self.winfo_width() // 2) - (ancho // 2)
+        y = self.winfo_rooty() + (self.winfo_height() // 2) - (alto // 2)
+        detalle.geometry(f"{ancho}x{alto}+{max(0, x)}+{max(0, y)}")
+
+        estado = str(notif.get("estado", "CORRECTO")).upper()
+        dif = float(notif.get("diferencia") or 0.0)
+        if estado == "FALTANTE":
+            color_est, fondo_est = COLOR_ROJO, "#FDEDEC"
+            resumen_est = f"FALTANTE EN CAJA: -${abs(dif):,.2f}"
+        elif estado == "SOBRANTE":
+            color_est, fondo_est = COLOR_AMBAR, "#FEF9E7"
+            resumen_est = f"SOBRANTE EN CAJA: +${abs(dif):,.2f}"
+        else:
+            color_est, fondo_est = COLOR_VERDE, "#EAFAF1"
+            resumen_est = "CORTE CORRECTO (SIN DIFERENCIAS)"
+
+        tk.Label(
+            detalle,
+            text=f"Reporte de Cierre — {notif.get('numero_caja', 'N/D')}",
+            font=("Segoe UI", 13, "bold"),
+            fg=COLOR_MARCA,
+            bg="#FFFFFF",
+        ).pack(pady=(16, 4))
+
+        fecha = notif.get("fecha_cierre")
+        fecha_txt = fecha.strftime("%d/%m/%Y %H:%M:%S") if hasattr(fecha, "strftime") else str(fecha or "")
+
+        banner = tk.Frame(detalle, bg=fondo_est, highlightbackground=color_est, highlightthickness=1)
+        banner.pack(fill="x", padx=22, pady=10)
+        tk.Label(
+            banner,
+            text=resumen_est,
+            font=("Segoe UI", 11, "bold"),
+            fg=color_est,
+            bg=fondo_est,
+            pady=8,
+        ).pack()
+
+        tabla = tk.Frame(detalle, bg="#FFFFFF")
+        tabla.pack(fill="x", padx=26, pady=6)
+
+        filas = [
+            ("Corte #:", str(notif.get("id_corte_caja", "N/D"))),
+            ("Cajero:", str(notif.get("nombre_cajero", "N/D"))),
+            ("Origen / Plataforma:", str(notif.get("plataforma", "Escritorio"))),
+            ("Fecha y hora:", fecha_txt),
+            ("Cantidad inicial (Fondo):", f"${float(notif.get('monto_inicial', 0)):,.2f}"),
+            ("Monto correcto esperado:", f"${float(notif.get('monto_esperado', 0)):,.2f}"),
+            ("Efectivo reportado:", f"${float(notif.get('monto_real', 0)):,.2f}"),
+        ]
+
+        for idx, (k, v) in enumerate(filas):
+            tk.Label(tabla, text=k, font=("Segoe UI", 9, "bold"), fg="#555555", bg="#FFFFFF").grid(
+                row=idx, column=0, sticky="w", pady=3
+            )
+            tk.Label(tabla, text=v, font=("Segoe UI", 9), fg="#222222", bg="#FFFFFF").grid(
+                row=idx, column=1, sticky="e", pady=3
+            )
+        tabla.grid_columnconfigure(1, weight=1)
+
+        tk.Button(
+            detalle,
+            text="ENTENDIDO (CERRAR)",
+            bg=COLOR_MARCA,
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            cursor="hand2",
+            padx=18,
+            pady=7,
+            command=detalle.destroy,
+        ).pack(pady=(14, 12))
+
+        # Recarga la lista para que el mensaje desaparezca enseguida
+        self.after(250, self.cargar_notificaciones)
+
+
+class VentanaUsuariosEnLinea(tk.Toplevel):
+    """Muestra qué usuarios están conectados actualmente desde Escritorio, Web o Móvil."""
+
+    def __init__(self, parent, controlador):
+        raiz = parent.winfo_toplevel()
+        super().__init__(raiz)
+        self.controlador = controlador
+        self.title("Usuarios en línea")
+        self.configure(bg=estilos.FONDO)
+        self.transient(raiz)
+
+        ancho, alto = 380, 300
+        x = raiz.winfo_rootx() + (raiz.winfo_width() // 2) - (ancho // 2)
+        y = raiz.winfo_rooty() + (raiz.winfo_height() // 2) - (alto // 2)
+        self.geometry(f"{ancho}x{alto}+{max(0, x)}+{max(0, y)}")
+
+        tk.Label(
+            self,
+            text="🟢 Sesiones activas en tiempo real",
+            font=("Segoe UI", 11, "bold"),
+            fg="#1E8449",
+            bg=estilos.FONDO,
+        ).pack(pady=(14, 8))
+
+        self.lista = tk.Frame(self, bg=estilos.FONDO)
+        self.lista.pack(fill="both", expand=True, padx=16, pady=4)
+
+        tk.Button(
+            self,
+            text="Cerrar",
+            bg=COLOR_MARCA,
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            cursor="hand2",
+            padx=16,
+            pady=5,
+            command=self.destroy,
+        ).pack(pady=(6, 12))
+
+        self._cargar()
+
+    def _cargar(self):
+        tk.Label(self.lista, text="Consultando...", bg=estilos.FONDO, fg="#666666").pack(pady=20)
+
+        def worker():
+            activos = self.controlador.obtener_usuarios_en_linea()
+            if self.winfo_exists():
+                self.after(0, lambda: self._pintar(activos))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pintar(self, activos):
+        if not self.winfo_exists():
+            return
+        for w in self.lista.winfo_children():
+            w.destroy()
+
+        if not activos:
+            tk.Label(self.lista, text="No hay otros usuarios activos ahora.", bg=estilos.FONDO, fg="#666666").pack(pady=20)
+            return
+
+        for u in activos:
+            fila = tk.Frame(self.lista, bg="#FFFFFF", bd=1, relief="solid", padx=10, pady=7)
+            fila.pack(fill="x", pady=4)
+            tk.Label(
+                fila,
+                text=f"● {u.get('username', '')} ({u.get('rol', '')})",
+                font=("Segoe UI", 9, "bold"),
+                fg="#1E8449",
+                bg="#FFFFFF",
+            ).pack(side="left")
+            tk.Label(
+                fila,
+                text=u.get("plataforma", "Escritorio"),
+                font=("Segoe UI", 8, "bold"),
+                fg="#3A8D96",
+                bg="#EAF2F8",
+                padx=6,
+                pady=2,
+            ).pack(side="right")

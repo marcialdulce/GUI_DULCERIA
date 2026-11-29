@@ -1,4 +1,5 @@
 import tkinter as tk
+import threading
 from tkinter import ttk, messagebox, simpledialog
 from vistas import estilos
 
@@ -37,6 +38,7 @@ class PanelInventario(tk.Frame):
             tk.Button(barra, text="ELIMINAR SELECCIONADO", bg="#C0392B", fg="white", relief="flat", cursor="hand2", command=self.eliminar_seleccionado).pack(side="left", padx=5, pady=4)
 
         tk.Button(barra, text="REGISTRAR MERMA", bg="#E74C3C", fg="white", relief="flat", cursor="hand2", command=self.abrir_merma).pack(side="right", padx=10, pady=4)
+        tk.Button(barra, text="VER MERMAS", bg="#8E44AD", fg="white", relief="flat", cursor="hand2", command=self.ver_historial_mermas).pack(side="right", padx=(0, 6), pady=4)
 
         columnas = ("SEL", "ID", "PRODUCTO", "PRECIO", "STOCK", "STOCK MÍN.", "ESTADO")
         self.tabla = ttk.Treeview(self, columns=columnas, show="headings")
@@ -105,19 +107,76 @@ class PanelInventario(tk.Frame):
             )
 
     def abrir_merma(self):
-        item = self._validar_unico_seleccionado("Marca la casilla de 1 producto.")
-        if not item:
-            return
+     item = self._validar_unico_seleccionado("Marca la casilla de 1 producto.")
+     if not item:
+         return
 
-        id_prod, nombre = item[1], item[2]
-        cant = simpledialog.askinteger("Merma", f"¿Unidades de '{nombre}' perdidas/dañadas?", minvalue=1)
-        if cant and cant > 0:
-            ok, msg = self.controlador.registrar_merma(id_prod, cant, "Merma manual")
-            if ok:
-                messagebox.showinfo(MSG_EXITO, msg)
-                self.notificar_filtros()
-            else:
-                messagebox.showerror(MSG_ERROR, msg)
+     id_prod, nombre = item[1], item[2]
+     cant = simpledialog.askinteger("Merma", f"¿Unidades de '{nombre}' perdidas/dañadas?", minvalue=1)
+     if not cant or cant <= 0:
+         return
+     motivo = simpledialog.askstring(
+         "Motivo de merma",
+         f"Motivo de la merma para '{nombre}':",
+         initialvalue="Producto dañado / caducado",
+     )
+     if motivo is None:
+         return
+     ok, msg = self.controlador.registrar_merma(id_prod, cant, motivo.strip() or "Merma manual")
+     if ok:
+         messagebox.showinfo(MSG_EXITO, msg)
+         self.notificar_filtros()
+     else:
+         messagebox.showerror(MSG_ERROR, msg)
+
+    def ver_historial_mermas(self):
+        modal = tk.Toplevel(self)
+        modal.title("Historial de Mermas Registradas")
+        modal.geometry("760x440")
+        modal.configure(bg=estilos.FONDO)
+        modal.transient(self.winfo_toplevel())
+
+        tk.Label(
+            modal,
+            text="HISTORIAL DE MERMAS Y AJUSTES NEGATIVOS",
+            bg="#8E44AD",
+            fg="white",
+            font=("Arial", 11, "bold"),
+            pady=8,
+        ).pack(fill="x")
+
+        cols = ("ID", "FECHA", "PRODUCTO", "MERMA", "STOCK RESULT.", "MOTIVO")
+        tabla = ttk.Treeview(modal, columns=cols, show="headings")
+        anchos = {"ID": 55, "FECHA": 140, "PRODUCTO": 220, "MERMA": 70, "STOCK RESULT.": 95, "MOTIVO": 160}
+        for c in cols:
+            tabla.heading(c, text=c)
+            tabla.column(c, width=anchos[c], anchor="w" if c in ("PRODUCTO", "MOTIVO") else "center")
+        tabla.pack(fill="both", expand=True, padx=12, pady=10)
+        tabla.insert("", "end", values=("", "", "Cargando historial de mermas...", "", "", ""))
+
+        def worker():
+            filas = self.controlador.obtener_historial_mermas()
+            if modal.winfo_exists():
+                modal.after(0, lambda: pintar(filas))
+
+        def pintar(filas):
+            if not modal.winfo_exists():
+                return
+            for i in tabla.get_children():
+                tabla.delete(i)
+            if not filas:
+                tabla.insert("", "end", values=("", "", "No hay mermas registradas.", "", "", ""))
+                return
+            for f in filas:
+                fh = f.get("fecha")
+                fh_txt = fh.strftime("%d/%m/%Y %H:%M") if hasattr(fh, "strftime") else str(fh or "")
+                tabla.insert(
+                    "",
+                    "end",
+                    values=(f["id"], fh_txt, f["producto"], f"-{f['unidades']}", f["stock_despues"], f["motivo"]),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _producto_por_id(self, id_prod):
         return next((p for p in self.controlador.modelo.inventario if int(p["id_producto"]) == int(id_prod)), None)

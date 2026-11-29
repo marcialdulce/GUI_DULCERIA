@@ -1,9 +1,11 @@
 import tkinter as tk
+# Agrega arriba junto a los imports:
+import threading
 from tkinter import ttk, messagebox, simpledialog
 from vistas import estilos
 
 MAX_TARJETAS = 40
-MS_ESPERA_BUSQUEDA = 250
+MS_ESPERA_BUSQUEDA = 180
 
 
 class PanelVentas(tk.Frame):
@@ -34,11 +36,24 @@ class PanelVentas(tk.Frame):
             font=("Arial", 9, "bold"),
         ).pack(side="left", padx=10)
 
+        tk.Button(
+            barra_busqueda,
+            text="↻",
+            bg="#2E737A",
+            fg="#FFFFFF",
+            font=("Arial", 10, "bold"),
+            relief="flat",
+            cursor="hand2",
+            width=3,
+            command=lambda: self.refrescar_pantalla(forzar=True),
+        ).pack(side="right", padx=(0, 8), pady=6)
+
         self.txt_buscar_venta = tk.Entry(barra_busqueda, width=22)
-        self.txt_buscar_venta.pack(side="right", padx=10, pady=8)
+        self.txt_buscar_venta.pack(side="right", padx=8, pady=8)
         self._id_busqueda = None
         self.txt_buscar_venta.bind("<KeyRelease>", self._programar_busqueda)
         self.txt_buscar_venta.bind("<Return>", self._agregar_por_enter)
+        self.txt_buscar_venta.bind("<F12>", lambda e: self._continuar_a_cobros())
 
         self.canvas_productos = tk.Canvas(panel_izq, bg="#EAEAEA", highlightthickness=0)
         self.scrollbar = ttk.Scrollbar(panel_izq, orient="vertical", command=self.canvas_productos.yview)
@@ -73,7 +88,6 @@ class PanelVentas(tk.Frame):
         self.tabla_ticket.pack(fill="both", expand=True, padx=10)
         self.tabla_ticket.bind("<ButtonRelease-1>", self._toggle_seleccion_ticket)
 
-        # Controles de edición individual del carrito
         frame_editar = tk.Frame(panel_der, bg="#F4F4F4")
         frame_editar.pack(fill="x", padx=10, pady=(8, 4))
 
@@ -95,7 +109,6 @@ class PanelVentas(tk.Frame):
             command=self._quitar_seleccionado,
         ).pack(side="right")
 
-        # Desglose con IVA incluido
         frame_desglose = tk.Frame(panel_der, bg="#F4F4F4")
         frame_desglose.pack(fill="x", padx=20, pady=(10, 8))
 
@@ -120,7 +133,7 @@ class PanelVentas(tk.Frame):
         self.label_total.pack(side="right")
 
         tk.Button(
-            panel_der, text="CONTINUAR A COBROS Y PAGOS", bg="#F4D03F",
+            panel_der, text="CONTINUAR A COBROS Y PAGOS (F12)", bg="#F4D03F",
             font=("Arial", 10, "bold"), relief="flat", cursor="hand2",
             command=self._continuar_a_cobros,
         ).pack(fill="x", padx=15, pady=(6, 8))
@@ -134,7 +147,6 @@ class PanelVentas(tk.Frame):
         self.refrescar_pantalla()
 
     def _toggle_seleccion_ticket(self, event):
-        """Marca con ☑ únicamente la fila clickeada y desmarca las demás."""
         fila_id = self.tabla_ticket.identify_row(event.y)
         if not fila_id:
             return
@@ -161,7 +173,7 @@ class PanelVentas(tk.Frame):
 
     def _aplicar_busqueda(self):
         self._id_busqueda = None
-        productos, _, _ = self.controlador.obtener_datos_ventas()
+        productos = self.controlador.obtener_inventario_rapido()
         self.dibujar_catalogo(productos)
         self.canvas_productos.yview_moveto(0)
 
@@ -177,12 +189,23 @@ class PanelVentas(tk.Frame):
                 return
             if self.controlador.procesar_agregar(prod_codigo, 1):
                 self.txt_buscar_venta.delete(0, "end")
-                self.refrescar_pantalla()
+                self.dibujar_ticket(self.controlador.modelo.ticket_actual, mantener_marcado=self._producto_marcado)
             return
 
         self._aplicar_busqueda()
         if len(self._productos_filtrados) == 1:
             self.intentar_agregar(self._productos_filtrados[0])
+
+    def _mostrar_cargando_catalogo(self):
+        for widget in self.frame_lista.winfo_children():
+            widget.destroy()
+        tk.Label(
+            self.frame_lista,
+            text="Cargando catálogo de productos...",
+            bg="#EAEAEA",
+            fg="#555555",
+            font=("Arial", 10, "italic"),
+        ).pack(pady=30)
 
     def dibujar_catalogo(self, productos_disponibles):
         texto = self.txt_buscar_venta.get().strip().lower()
@@ -251,7 +274,7 @@ class PanelVentas(tk.Frame):
         if not cantidad_pedida:
             return
 
-        _, carrito, _ = self.controlador.obtener_datos_ventas()
+        carrito = self.controlador.modelo.ticket_actual
         cantidad_en_carrito = sum(p["cantidad"] for p in carrito if p.get("producto") == producto["nombre"])
 
         if (cantidad_en_carrito + cantidad_pedida) > producto["stock"]:
@@ -262,8 +285,7 @@ class PanelVentas(tk.Frame):
             return
 
         if self.controlador.procesar_agregar(producto, cantidad_pedida):
-            _, carrito, _ = self.controlador.obtener_datos_ventas()
-            self.dibujar_ticket(carrito, mantener_marcado=self._producto_marcado)
+            self.dibujar_ticket(self.controlador.modelo.ticket_actual, mantener_marcado=self._producto_marcado)
 
     def _nombre_marcado(self):
         for iid in self.tabla_ticket.get_children():
@@ -281,9 +303,8 @@ class PanelVentas(tk.Frame):
         if not ok:
             messagebox.showwarning("Stock", msg)
             return
-        _, carrito, _ = self.controlador.obtener_datos_ventas()
         self._producto_marcado = None if msg == "eliminado" else nombre
-        self.dibujar_ticket(carrito, mantener_marcado=self._producto_marcado)
+        self.dibujar_ticket(self.controlador.modelo.ticket_actual, mantener_marcado=self._producto_marcado)
 
     def _quitar_seleccionado(self):
         nombre = self._nombre_marcado()
@@ -291,12 +312,10 @@ class PanelVentas(tk.Frame):
             return
         self.controlador.quitar_del_ticket(nombre)
         self._producto_marcado = None
-        _, carrito, _ = self.controlador.obtener_datos_ventas()
-        self.dibujar_ticket(carrito)
+        self.dibujar_ticket(self.controlador.modelo.ticket_actual)
 
     def _continuar_a_cobros(self):
-        _, carrito, _ = self.controlador.obtener_datos_ventas()
-        if not carrito:
+        if not self.controlador.modelo.ticket_actual:
             messagebox.showwarning("Carrito vacío", "Agrega al menos un producto antes de pasar a cobros.")
             return
         if self.ir_a_cobros:
@@ -327,19 +346,46 @@ class PanelVentas(tk.Frame):
         self.label_iva.config(text=f"${iva:.2f}")
         self.label_total.config(text=f"${total:.2f}")
 
-    def refrescar_pantalla(self):
-        productos, carrito, _ = self.controlador.obtener_datos_ventas()
+    def refrescar_pantalla(self, forzar=False):
+        if forzar:
+            self.controlador.modelo.invalidar_inventario()
+
+        if self.controlador.inventario_en_cache():
+            productos, carrito, _ = self.controlador.obtener_datos_ventas()
+            self.dibujar_catalogo(productos)
+            self.dibujar_ticket(carrito, mantener_marcado=self._producto_marcado)
+            return
+
+        for widget in self.frame_lista.winfo_children():
+            widget.destroy()
+        tk.Label(
+            self.frame_lista,
+            text="Cargando catálogo de productos...",
+            bg="#EAEAEA",
+            fg="#555555",
+            font=("Arial", 10, "italic"),
+        ).pack(pady=30)
+
+        def worker():
+            productos, carrito, _ = self.controlador.obtener_datos_ventas()
+            if self.winfo_exists():
+                self.after(0, lambda: self._pintar_desde_hilo(productos, carrito))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pintar_desde_hilo(self, productos, carrito):
+        if not self.winfo_exists():
+            return
         self.dibujar_catalogo(productos)
         self.dibujar_ticket(carrito, mantener_marcado=self._producto_marcado)
 
     def limpiar_carrito(self):
-        _, carrito, _ = self.controlador.obtener_datos_ventas()
-        if not carrito:
+        if not self.controlador.modelo.ticket_actual:
             return
         if messagebox.askyesno("Limpiar Carrito", "¿Estás seguro de vaciar el carrito actual? (Aún no se ha cobrado)"):
             self._producto_marcado = None
             self.controlador.vaciar_ticket_actual()
-            self.refrescar_pantalla()
+            self.dibujar_ticket(self.controlador.modelo.ticket_actual)
 
     def _activar_scroll(self, event=None):
         self.canvas_productos.bind_all("<MouseWheel>", self._on_mousewheel)

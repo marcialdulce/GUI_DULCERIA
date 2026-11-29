@@ -1,4 +1,5 @@
-from datetime import datetime
+
+from datetime import datetime, timedelta
 from modelos.conexion import conectar_bd
 
 FORMATO_FECHA = "%Y-%m-%d %H:%M:%S"
@@ -140,63 +141,134 @@ class RepositorioVentas:
         finally:
             conexion.close()
 
-    def tamano_actual(self, usuario_filtro=None):
+    def _construir_filtros_historial(
+        self, usuario_filtro=None, fecha_filtro="", metodo_filtro=None, id_turno_filtro=None, solo_hoy=False
+    ):
+        condiciones, params = [], []
+
+        if id_turno_filtro:
+            condiciones.append("v.id_corte_caja = %s")
+            params.append(int(id_turno_filtro))
+        elif usuario_filtro:
+            condiciones.append("""v.id_corte_caja IN (
+                SELECT c.id_corte_caja FROM cortes_caja c
+                JOIN usuarios u ON c.id_usuario = u.id_usuario
+                WHERE u.username = %s
+            )""")
+            params.append(usuario_filtro)
+
+        if solo_hoy:
+            condiciones.append("DATE(v.fecha_hora) = CURDATE()")
+        else:
+            f = (fecha_filtro or "").strip()
+            if f:
+                if len(f) == 10 and f[4] == "-" and f[7] == "-":
+                    try:
+                        d0 = datetime.strptime(f, "%Y-%m-%d")
+                        condiciones.append("v.fecha_hora >= %s AND v.fecha_hora < %s")
+                        params.extend([
+                            d0.strftime("%Y-%m-%d 00:00:00"),
+                            (d0 + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00"),
+                        ])
+                    except ValueError:
+                        condiciones.append("DATE_FORMAT(v.fecha_hora, '%%Y-%%m-%%d') LIKE %s")
+                        params.append(f"{f}%")
+                elif len(f) == 7 and f[4] == "-":
+                    try:
+                        d0 = datetime.strptime(f + "-01", "%Y-%m-%d")
+                        d1 = datetime(d0.year + (1 if d0.month == 12 else 0), 1 if d0.month == 12 else d0.month + 1, 1)
+                        condiciones.append("v.fecha_hora >= %s AND v.fecha_hora < %s")
+                        params.extend([d0.strftime("%Y-%m-%d 00:00:00"), d1.strftime("%Y-%m-%d 00:00:00")])
+                    except ValueError:
+                        condiciones.append("DATE_FORMAT(v.fecha_hora, '%%Y-%%m-%%d') LIKE %s")
+                        params.append(f"{f}%")
+                elif len(f) == 4 and f.isdigit():
+                    anio = int(f)
+                    condiciones.append("v.fecha_hora >= %s AND v.fecha_hora < %s")
+                    params.extend([f"{anio}-01-01 00:00:00", f"{anio + 1}-01-01 00:00:00"])
+                else:
+                    condiciones.append("DATE_FORMAT(v.fecha_hora, '%%Y-%%m-%%d') LIKE %s")
+                    params.append(f"{f}%")
+
+        if metodo_filtro and metodo_filtro != "Todos":
+            condiciones.append("""EXISTS (
+                SELECT 1 FROM pagos_ventas pv2
+                JOIN metodos_pago mp2 ON pv2.id_metodo_pago = mp2.id_metodo_pago
+                WHERE pv2.id_venta = v.id_venta AND mp2.nombre_metodo_pago = %s
+            )""")
+            params.append(metodo_filtro)
+
+        where_sql = ("WHERE " + " AND ".join(condiciones)) if condiciones else ""
+        return where_sql, params
+
+    def tamano_actual(
+        self, usuario_filtro=None, fecha_filtro="", metodo_filtro=None, id_turno_filtro=None, solo_hoy=False
+    ):
         conexion = conectar_bd()
         if not conexion:
             return 0
         try:
             cur = conexion.cursor()
-            if usuario_filtro:
-                cur.execute("""
-                    SELECT COUNT(*) FROM ventas v
-                    JOIN cortes_caja c ON v.id_corte_caja = c.id_corte_caja
-                    JOIN usuarios u ON c.id_usuario = u.id_usuario
-                    WHERE u.username = %s
-                """, (usuario_filtro,))
-            else:
-                cur.execute("SELECT COUNT(*) FROM ventas")
-            return cur.fetchone()[0]
+            where_sql, params = self._construir_filtros_historial(
+                usuario_filtro, fecha_filtro, metodo_filtro, id_turno_filtro, solo_hoy
+            )
+            cur.execute(f"SELECT COUNT(*) FROM ventas v {where_sql}", tuple(params))
+            return int(cur.fetchone()[0] or 0)
         finally:
             conexion.close()
 
-    def iterar(self, limite, usuario_filtro=None):
+    def iterar(
+        self, limite, usuario_filtro=None, fecha_filtro="", metodo_filtro=None, id_turno_filtro=None, solo_hoy=False
+    ):
         conexion = conectar_bd()
         if not conexion:
             return
         try:
             cur = conexion.cursor(dictionary=True)
-            filtro, params = "", []
-            if usuario_filtro:
-                filtro = """WHERE v.id_corte_caja IN (
-                    SELECT c.id_corte_caja FROM cortes_caja c
-                    JOIN usuarios u ON c.id_usuario = u.id_usuario
-                    WHERE u.username = %s)"""
-                params = [usuario_filtro]
-
+            where_sql, params = self._construir_filtros_historial(
+                usuario_filtro, fecha_filtro, metodo_filtro, id_turno_filtro, solo_hoy
+            )
             cur.execute(f"""
                 SELECT v.id_venta, v.folio, v.fecha_hora,
                        v.subtotal, v.impuesto, (v.subtotal + v.impuesto) AS total,
                        COALESCE((SELECT mp.nombre_metodo_pago FROM pagos_ventas pv
                                  JOIN metodos_pago mp ON pv.id_metodo_pago = mp.id_metodo_pago
                                  WHERE pv.id_venta = v.id_venta LIMIT 1), 'Efectivo') AS metodo_pago
-                FROM ventas v {filtro}
-                ORDER BY v.fecha_hora LIMIT %s
-            """, params + [limite])
-
+                FROM ventas v {where_sql}
+                ORDER BY v.fecha_hora ASC, v.id_venta ASC
+                LIMIT %s
+            """, tuple(params + [int(limite)]))
             ventas = cur.fetchall()
-            for i, v in enumerate(ventas, 1):
-                v["fecha"] = v["fecha_hora"].strftime("%Y-%m-%d %H:%M:%S") if v.get("fecha_hora") else ""
-                cur.execute("""
-                    SELECT p.nombre_dulce AS producto, dv.cantidad, dv.subtotal
+            tam_lote = 100
+            procesadas = 0
+
+            for inicio in range(0, len(ventas), tam_lote):
+                lote = ventas[inicio:inicio + tam_lote]
+                ids = [v["id_venta"] for v in lote]
+                placeholders = ", ".join(["%s"] * len(ids))
+                cur.execute(f"""
+                    SELECT dv.id_venta, p.nombre_dulce AS producto, dv.cantidad, dv.subtotal
                     FROM detalles_ventas dv
                     JOIN productos p ON dv.id_producto = p.id_producto
-                    WHERE dv.id_venta = %s
-                """, (v["id_venta"],))
-                v["articulos"] = cur.fetchall()
-                v["subtotal"] = float(v["subtotal"])
-                v["impuesto"] = float(v["impuesto"])
-                v["total"] = float(v["total"])
-                yield v, i
+                    WHERE dv.id_venta IN ({placeholders})
+                """, tuple(ids))
+
+                mapa_detalles = {vid: [] for vid in ids}
+                for d in cur.fetchall():
+                    mapa_detalles[d["id_venta"]].append({
+                        "producto": d["producto"],
+                        "cantidad": int(d["cantidad"]),
+                        "subtotal": float(d["subtotal"]),
+                    })
+
+                for v in lote:
+                    procesadas += 1
+                    v["fecha"] = v["fecha_hora"].strftime("%Y-%m-%d %H:%M:%S") if v.get("fecha_hora") else ""
+                    v["articulos"] = mapa_detalles.get(v["id_venta"], [])
+                    v["subtotal"] = float(v["subtotal"])
+                    v["impuesto"] = float(v["impuesto"])
+                    v["total"] = float(v["total"])
+                    yield v, procesadas
         finally:
             conexion.close()
 
@@ -253,7 +325,7 @@ class RepositorioVentas:
         finally:
             conexion.close()
 
-    def obtener_por_turno(self, id_corte_caja, limite=200):
+    def obtener_por_turno(self, id_corte_caja, limite=200, solo_hoy=False):
         if not id_corte_caja:
             return []
         conexion = conectar_bd()
@@ -262,6 +334,7 @@ class RepositorioVentas:
         try:
             cur = conexion.cursor(dictionary=True)
             limite_sql = f"LIMIT {int(limite)}" if limite else ""
+            filtro_hoy = " AND DATE(v.fecha_hora) = CURDATE()" if solo_hoy else ""
             cur.execute(f"""
                 SELECT v.id_venta, v.folio, v.fecha_hora,
                        v.subtotal, v.impuesto, (v.subtotal + v.impuesto) AS total,
@@ -272,9 +345,10 @@ class RepositorioVentas:
                        f.folio AS folio_factura
                 FROM ventas v
                 LEFT JOIN facturas f ON v.id_venta = f.id_venta
-                WHERE v.id_corte_caja = %s
+                WHERE v.id_corte_caja = %s {filtro_hoy}
                 ORDER BY v.id_venta DESC
                 {limite_sql}
+        
             """, (id_corte_caja,))
             rows = cur.fetchall()
             if not rows:

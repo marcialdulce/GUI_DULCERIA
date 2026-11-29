@@ -69,13 +69,25 @@ class ResumenVentas:
 class TareaCargarVentas:
     """Runnable: lee el archivo de ventas y calcula el resumen."""
 
-    def __init__(self, repositorio, cola, cancelar, fecha_filtro="", tam_bloque=TAM_BLOQUE, usuario_filtro=None):
+    def __init__(
+        self,
+        repositorio,
+        cola,
+        cancelar,
+        fecha_filtro="",
+        tam_bloque=TAM_BLOQUE,
+        usuario_filtro=None,
+        id_turno_filtro=None,
+        solo_hoy=False,
+    ):
         self.repo = repositorio
         self.cola = cola
-        self.cancelar = cancelar              # threading.Event: "por favor, detente"
-        self.fecha_filtro = fecha_filtro      # prefijo: "2026", "2026-10" o "2026-10-18"
+        self.cancelar = cancelar
+        self.fecha_filtro = fecha_filtro
         self.tam_bloque = tam_bloque
-        self.usuario_filtro = usuario_filtro  # un cajero solo ve SUS ventas
+        self.usuario_filtro = usuario_filtro
+        self.id_turno_filtro = id_turno_filtro
+        self.solo_hoy = solo_hoy
 
     def _avisar(self, tipo, **datos):
         self.cola.put({"tarea": "carga", "tipo": tipo, **datos})
@@ -83,12 +95,23 @@ class TareaCargarVentas:
     def run(self):
         inicio = time.perf_counter()
         try:
-            limite = self.repo.tamano_actual(self.usuario_filtro)
+            limite = self.repo.tamano_actual(
+                self.usuario_filtro,
+                self.fecha_filtro,
+                id_turno_filtro=self.id_turno_filtro,
+                solo_hoy=self.solo_hoy,
+            )
             resumen = ResumenVentas(fecha_filtro=self.fecha_filtro)
             ultimas = deque(maxlen=MAX_FILAS_TABLA)
             leidas = 0
 
-            for venta, bytes_leidos in self.repo.iterar(limite, self.usuario_filtro):
+            for venta, bytes_leidos in self.repo.iterar(
+                limite,
+                self.usuario_filtro,
+                self.fecha_filtro,
+                id_turno_filtro=self.id_turno_filtro,
+                solo_hoy=self.solo_hoy,
+            ):
                 leidas += 1
                 
                 # 1. Delegamos el procesamiento de la venta a una función auxiliar

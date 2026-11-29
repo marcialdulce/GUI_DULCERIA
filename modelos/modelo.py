@@ -11,8 +11,28 @@ class ModeloDulceria:
         self.ticket_actual = []
         self._cache_inventario = None
         self._cache_inventario_hora = 0.0
+        self._cache_roles = {}
 
-    def _ejecutar_consulta(self, query, parametros=None, fetch=False, fetchall=False):
+    def _cerrar_seguro(self, conexion, cursor=None):
+     if cursor:
+         try:
+             cursor.close()
+         except Exception:
+             pass
+     if conexion:
+         try:
+             if getattr(conexion, "in_transaction", False):
+                 conexion.rollback()
+         except Exception:
+             pass
+         try:
+             conexion.close()
+         except Exception:
+             pass
+         
+    def _ejecutar_consulta(
+        self, query, parametros=None, fetch=False, fetchall=False, invalidar_cache=True
+    ):
         conexion = conectar_bd()
         if not conexion:
             return None
@@ -25,27 +45,41 @@ class ModeloDulceria:
             if fetchall:
                 return cursor.fetchall()
             conexion.commit()
-            self.invalidar_inventario()
+            if invalidar_cache:
+                self.invalidar_inventario()
             return cursor.lastrowid or True
         except Exception as e:
-            conexion.rollback()
+            try:
+                conexion.rollback()
+            except Exception:
+                pass
             raise e
         finally:
-            if cursor:
-                cursor.close()
-            if conexion.is_connected():
-                conexion.close()
+            self._cerrar_seguro(conexion, cursor)
 
     def validar_usuario(self, username, password):
-        query = "SELECT id_usuario, id_rol, password_hash FROM usuarios WHERE username = %s AND estado = 'activo'"
+        query = """
+            SELECT u.id_usuario, u.id_rol, u.password_hash, u.username,
+                   COALESCE(r.nombre_rol, 'Cajero') AS nombre_rol
+            FROM usuarios u
+            LEFT JOIN roles r ON u.id_rol = r.id_rol
+            WHERE u.username = %s AND u.estado = 'activo'
+        """
         resultado = self._ejecutar_consulta(query, (username.strip(),), fetch=True)
         if resultado and verificar_password(password, resultado["password_hash"]):
+            self._cache_roles[resultado["id_rol"]] = resultado["nombre_rol"]
             return resultado
         return None
 
     def obtener_rol(self, id_rol):
-        resultado = self._ejecutar_consulta("SELECT nombre_rol FROM roles WHERE id_rol = %s", (id_rol,), fetch=True)
-        return resultado["nombre_rol"] if resultado else "Cajero"
+        if id_rol in self._cache_roles:
+            return self._cache_roles[id_rol]
+        resultado = self._ejecutar_consulta(
+            "SELECT nombre_rol FROM roles WHERE id_rol = %s", (id_rol,), fetch=True
+        )
+        rol = resultado["nombre_rol"] if resultado else "Cajero"
+        self._cache_roles[id_rol] = rol
+        return rol
 
     def invalidar_inventario(self):
         self._cache_inventario = None
@@ -64,21 +98,161 @@ class ModeloDulceria:
                    m.nombre_marca AS marca, c.nombre_categoria AS categoria,
                    p.precio_venta AS precio, p.stock_minimo,
                    p.id_marca, p.id_categoria, p.id_unidad, p.id_proveedor,
-                   COALESCE((
-                       SELECT stock_resultante FROM movimientos_inventario mi
-                       WHERE mi.id_producto = p.id_producto
-                       ORDER BY mi.id_movimiento_inventario DESC LIMIT 1
-                   ), 0) AS stock_actual
+                   COALESCE(mi.stock_resultante, 0) AS stock_actual
             FROM productos p
             LEFT JOIN marcas m ON p.id_marca = m.id_marca
             LEFT JOIN categorias c ON p.id_categoria = c.id_categoria
-            WHERE p.estado = 'activo' ORDER BY p.nombre_dulce
+            LEFT JOIN (
+                SELECT m1.id_producto, m1.stock_resultante
+                FROM movimientos_inventario m1
+                INNER JOIN (
+                    SELECT id_producto, MAX(id_movimiento_inventario) AS max_id
+                    FROM movimientos_inventario
+                    GROUP BY id_producto
+                ) m2 ON m1.id_movimiento_inventario = m2.max_id
+            ) mi ON p.id_producto = mi.id_producto
+            WHERE p.estado = 'activo'
+            ORDER BY p.nombre_dulce
         """
         filas = self._ejecutar_consulta(query, fetchall=True) or []
         for f in filas:
             f["precio"] = float(f["precio"])
             f["stock"] = int(f["stock_actual"])
         return filas
+
+    # ---------------- Notificaciones de Corte y Presencia en Línea ----------------
+    def registrar_notificacion_corte(
+        self,
+        id_corte_caja,
+        numero_caja,
+        nombre_cajero,
+        monto_inicial,
+        monto_esperado,
+        monto_real,
+        plataforma="Escritorio",
+        observaciones=None,
+    ):
+        inicial = round(float(monto_inicial or 0.0), 2)
+        esperado = round(float(monto_esperado or 0.0), 2)
+        real = round(float(monto_real or 0.0), 2)
+        diferencia = round(real - esperado, 2)
+
+        if abs(diferencia) < 0.005:
+            diferencia = 0.0
+            estado = "CORRECTO"
+        elif diferencia < 0:
+            estado = "FALTANTE"
+        else:
+            estado = "SOBRANTE"
+
+        query = """
+            INSERT INTO notificaciones_corte
+                (id_corte_caja, numero_caja, nombre_cajero, plataforma,
+                 monto_inicial, monto_esperado, monto_real, diferencia,
+                 estado, observaciones, leida)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
+        """
+        return self._ejecutar_consulta(
+            query,
+            (
+                id_corte_caja,
+                str(numero_caja or "N/D"),
+                str(nombre_cajero or "Cajero"),
+                plataforma,
+                inicial,
+                esperado,
+                real,
+                diferencia,
+                estado,
+                observaciones,
+            ),
+            invalidar_cache=False,
+        )
+
+    def contar_notificaciones_pendientes(self):
+        try:
+            fila = self._ejecutar_consulta(
+                "SELECT COUNT(*) AS total FROM notificaciones_corte WHERE leida = 0",
+                fetch=True,
+            )
+            return int((fila or {}).get("total") or 0)
+        except Exception:
+            return 0
+
+    def obtener_notificaciones_pendientes(self, limite=30):
+        try:
+            filas = (
+                self._ejecutar_consulta(
+                    """
+                    SELECT id_notificacion, id_corte_caja, numero_caja, nombre_cajero,
+                           plataforma, monto_inicial, monto_esperado, monto_real,
+                           diferencia, estado, observaciones, fecha_cierre
+                    FROM notificaciones_corte
+                    WHERE leida = 0
+                    ORDER BY fecha_cierre DESC, id_notificacion DESC
+                    LIMIT %s
+                    """,
+                    (int(limite),),
+                    fetchall=True,
+                )
+                or []
+            )
+            for f in filas:
+                for campo in ("monto_inicial", "monto_esperado", "monto_real", "diferencia"):
+                    f[campo] = round(float(f.get(campo) or 0.0), 2)
+            return filas
+        except Exception:
+            return []
+
+    def marcar_notificacion_leida(self, id_notificacion):
+        try:
+            self._ejecutar_consulta(
+                "UPDATE notificaciones_corte SET leida = 1 WHERE id_notificacion = %s",
+                (int(id_notificacion),),
+                invalidar_cache=False,
+            )
+            return True
+        except Exception:
+            return False
+
+    def registrar_actividad_usuario(self, id_usuario, plataforma="Escritorio"):
+        if not id_usuario:
+            return
+        try:
+            self._ejecutar_consulta(
+                """
+                UPDATE usuarios
+                SET ultima_actividad = NOW(), plataforma_actual = %s
+                WHERE id_usuario = %s
+                """,
+                (plataforma, int(id_usuario)),
+                invalidar_cache=False,
+            )
+        except Exception:
+            pass
+
+    def obtener_usuarios_en_linea(self, ventana_segundos=90):
+        try:
+            return (
+                self._ejecutar_consulta(
+                    """
+                    SELECT u.id_usuario, u.username,
+                           COALESCE(r.nombre_rol, 'Cajero') AS rol,
+                           COALESCE(u.plataforma_actual, 'Escritorio') AS plataforma,
+                           u.ultima_actividad
+                    FROM usuarios u
+                    LEFT JOIN roles r ON u.id_rol = r.id_rol
+                    WHERE u.estado = 'activo'
+                      AND u.ultima_actividad >= (NOW() - INTERVAL %s SECOND)
+                    ORDER BY u.ultima_actividad DESC
+                    """,
+                    (int(ventana_segundos),),
+                    fetchall=True,
+                )
+                or []
+            )
+        except Exception:
+            return []
 
     # ---------------- CRUD de Productos (Con Stock Actual) ----------------
     def crear_producto(self, datos):
@@ -88,7 +262,7 @@ class ModeloDulceria:
 
         con = conectar_bd()
         if not con:
-            return False, "No se pudo conectar a la base de datos."
+            return False, "No se pudo conectar a la bd."
         cur = None
         try:
             cur = con.cursor()
@@ -124,10 +298,7 @@ class ModeloDulceria:
                 return False, f"Ya existe un producto con el código de barras '{codigo}'."
             return False, f"Error al crear el producto: {str(e)}"
         finally:
-            if cur:
-                cur.close()
-            if con.is_connected():
-                con.close()
+            self._cerrar_seguro(con, cur)
 
     def actualizar_producto(self, id_producto, datos):
         codigo = str(datos.get("codigo_barras") or "").strip()
@@ -184,10 +355,7 @@ class ModeloDulceria:
                 return False, f"Ya existe otro producto con el código de barras '{codigo}'."
             return False, f"Error al actualizar el producto: {str(e)}"
         finally:
-            if cur:
-                cur.close()
-            if con.is_connected():
-                con.close()
+            self._cerrar_seguro(con, cur)
 
     # ---------------- Catálogos ----------------
     def obtener_marcas(self):
@@ -204,6 +372,7 @@ class ModeloDulceria:
 
     def eliminar_producto(self, id_producto):
         con = conectar_bd()
+        cur = None
         try:
             cur = con.cursor(dictionary=True)
             cur.execute("""
@@ -230,11 +399,11 @@ class ModeloDulceria:
             con.rollback()
             return False, f"Error al eliminar producto: {str(e)}"
         finally:
-            if con.is_connected():
-                con.close()
+            self._cerrar_seguro(con, cur)
 
     def registrar_merma(self, id_producto, cantidad, motivo="Merma manual"):
         con = conectar_bd()
+        cur = None
         try:
             cur = con.cursor(dictionary=True)
             cur.execute("""
@@ -245,15 +414,21 @@ class ModeloDulceria:
                 LIMIT 1
             """, (id_producto,))
             res = cur.fetchone()
-            stock_actual = res["stock_resultante"] if res else 0
+            stock_actual = int(res["stock_resultante"]) if res else 0
             if cantidad > stock_actual:
                 return False, "No puedes mermar más de lo que tienes en stock."
 
             nuevo_stock = stock_actual - cantidad
-            cur.execute("""
-                INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, id_producto)
-                VALUES ('ajuste', %s, %s, %s)
-            """, (-cantidad, nuevo_stock, id_producto))
+            try:
+                cur.execute("""
+                    INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, observaciones, id_producto)
+                    VALUES ('ajuste', %s, %s, %s, %s)
+                """, (-cantidad, nuevo_stock, (motivo or "Merma manual").strip(), id_producto))
+            except Exception:
+                cur.execute("""
+                    INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, id_producto)
+                    VALUES ('ajuste', %s, %s, %s)
+                """, (-cantidad, nuevo_stock, id_producto))
 
             con.commit()
             self.invalidar_inventario()
@@ -262,8 +437,37 @@ class ModeloDulceria:
             con.rollback()
             return False, str(e)
         finally:
-            if con.is_connected():
-                con.close()
+            self._cerrar_seguro(con, cur)
+
+    def obtener_historial_mermas(self, limite=100):
+        try:
+            return self._ejecutar_consulta("""
+                SELECT mi.id_movimiento_inventario AS id,
+                       mi.fecha_hora_movimiento AS fecha,
+                       p.nombre_dulce AS producto,
+                       ABS(mi.cantidad) AS unidades,
+                       mi.stock_resultante AS stock_despues,
+                       COALESCE(mi.observaciones, 'Merma / Ajuste negativo') AS motivo
+                FROM movimientos_inventario mi
+                JOIN productos p ON mi.id_producto = p.id_producto
+                WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0
+                ORDER BY mi.id_movimiento_inventario DESC
+                LIMIT %s
+            """, (int(limite),), fetchall=True) or []
+        except Exception:
+            return self._ejecutar_consulta("""
+                SELECT mi.id_movimiento_inventario AS id,
+                       mi.fecha_hora_movimiento AS fecha,
+                       p.nombre_dulce AS producto,
+                       ABS(mi.cantidad) AS unidades,
+                       mi.stock_resultante AS stock_despues,
+                       'Merma / Ajuste negativo' AS motivo
+                FROM movimientos_inventario mi
+                JOIN productos p ON mi.id_producto = p.id_producto
+                WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0
+                ORDER BY mi.id_movimiento_inventario DESC
+                LIMIT %s
+            """, (int(limite),), fetchall=True) or []
 
     # ---------------- Carrito y Cálculo con IVA Incluido ----------------
     def agregar_al_ticket(self, nombre_producto, cantidad):
@@ -354,24 +558,71 @@ class ModeloDulceria:
         where_f, params_f = self._clausula_fecha("f.fecha_hora_emision", anio, mes, dia)
         where_m, params_m = self._clausula_fecha("mi.fecha_hora_movimiento", anio, mes, dia)
 
-        lista = self._ejecutar_consulta(f"""
-            SELECT p.nombre_dulce,
-                   SUM(dv.cantidad) AS unidades_vendidas,
-                   SUM(dv.subtotal) AS ingresos_totales,
-                   COALESCE((
-                       SELECT dpp.costo_unitario
-                       FROM detalles_pedidos_proveedores dpp
-                       WHERE dpp.id_producto = p.id_producto
-                       ORDER BY dpp.id_detalle_pedido_proveedor DESC
-                       LIMIT 1
-                   ), 0) AS costo_unitario
-            FROM ventas v
-            JOIN detalles_ventas dv ON v.id_venta = dv.id_venta
-            JOIN productos p ON dv.id_producto = p.id_producto
-            WHERE 1=1 {where_v}
-            GROUP BY p.id_producto, p.nombre_dulce
-            ORDER BY ingresos_totales DESC
-        """, tuple(params_v), fetchall=True) or []
+        con = conectar_bd()
+        cur = None
+        try:
+            cur = con.cursor(dictionary=True, buffered=True)
+
+            cur.execute(f"""
+                SELECT p.nombre_dulce,
+                       SUM(dv.cantidad) AS unidades_vendidas,
+                       SUM(dv.subtotal) AS ingresos_totales,
+                       COALESCE((
+                           SELECT dpp.costo_unitario
+                           FROM detalles_pedidos_proveedores dpp
+                           WHERE dpp.id_producto = p.id_producto
+                           ORDER BY dpp.id_detalle_pedido_proveedor DESC
+                           LIMIT 1
+                       ), 0) AS costo_unitario
+                FROM ventas v
+                JOIN detalles_ventas dv ON v.id_venta = dv.id_venta
+                JOIN productos p ON dv.id_producto = p.id_producto
+                WHERE 1=1 {where_v}
+                GROUP BY p.id_producto, p.nombre_dulce
+                ORDER BY ingresos_totales DESC
+            """, tuple(params_v))
+            lista = cur.fetchall() or []
+
+            cur.execute(f"""
+                SELECT COUNT(*) AS num_ventas,
+                       COALESCE(SUM(v.subtotal + v.impuesto), 0) AS total_con_iva
+                FROM ventas v
+                WHERE 1=1 {where_v}
+            """, tuple(params_v))
+            res_ventas = cur.fetchone() or {}
+
+            cur.execute(f"""
+                SELECT COUNT(*) AS total_apartados,
+                       SUM(CASE WHEN a.estado = 'pendiente' THEN 1 ELSE 0 END) AS pendientes,
+                       SUM(CASE WHEN a.estado = 'liquidado' THEN 1 ELSE 0 END) AS liquidados,
+                       SUM(CASE WHEN a.estado = 'cancelado' THEN 1 ELSE 0 END) AS cancelados
+                FROM apartados a
+                WHERE 1=1 {where_a}
+            """, tuple(params_a))
+            res_apartados = cur.fetchone() or {}
+
+            cur.execute(f"""
+                SELECT COALESCE(SUM(pa.monto), 0) AS cobrado_apartados
+                FROM pagos_apartados pa
+                WHERE 1=1 {where_pa}
+            """, tuple(params_pa))
+            res_pagos_ap = cur.fetchone() or {}
+
+            cur.execute(f"""
+                SELECT COUNT(*) AS num_facturas
+                FROM facturas f
+                WHERE 1=1 {where_f}
+            """, tuple(params_f))
+            res_facturas = cur.fetchone() or {}
+
+            cur.execute(f"""
+                SELECT COALESCE(SUM(ABS(mi.cantidad)), 0) AS mermas
+                FROM movimientos_inventario mi
+                WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0 {where_m}
+            """, tuple(params_m))
+            res_mermas = cur.fetchone() or {}
+        finally:
+            self._cerrar_seguro(con, cur)
 
         ingreso_total = 0.0
         costo_total = 0.0
@@ -393,40 +644,6 @@ class ModeloDulceria:
             dulces_vendidos += uds
             ingreso_total += ing
             costo_total += costo_prod
-
-        res_ventas = self._ejecutar_consulta(f"""
-            SELECT COUNT(*) AS num_ventas,
-                   COALESCE(SUM(v.subtotal + v.impuesto), 0) AS total_con_iva
-            FROM ventas v
-            WHERE 1=1 {where_v}
-        """, tuple(params_v), fetch=True) or {}
-
-        res_apartados = self._ejecutar_consulta(f"""
-            SELECT COUNT(*) AS total_apartados,
-                   SUM(CASE WHEN a.estado = 'pendiente' THEN 1 ELSE 0 END) AS pendientes,
-                   SUM(CASE WHEN a.estado = 'liquidado' THEN 1 ELSE 0 END) AS liquidados,
-                   SUM(CASE WHEN a.estado = 'cancelado' THEN 1 ELSE 0 END) AS cancelados
-            FROM apartados a
-            WHERE 1=1 {where_a}
-        """, tuple(params_a), fetch=True) or {}
-
-        res_pagos_ap = self._ejecutar_consulta(f"""
-            SELECT COALESCE(SUM(pa.monto), 0) AS cobrado_apartados
-            FROM pagos_apartados pa
-            WHERE 1=1 {where_pa}
-        """, tuple(params_pa), fetch=True) or {}
-
-        res_facturas = self._ejecutar_consulta(f"""
-            SELECT COUNT(*) AS num_facturas
-            FROM facturas f
-            WHERE 1=1 {where_f}
-        """, tuple(params_f), fetch=True) or {}
-
-        res_mermas = self._ejecutar_consulta(f"""
-            SELECT COALESCE(SUM(ABS(mi.cantidad)), 0) AS mermas
-            FROM movimientos_inventario mi
-            WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0 {where_m}
-        """, tuple(params_m), fetch=True) or {}
 
         return {
             "ingreso_total": round(ingreso_total, 2),
@@ -463,7 +680,10 @@ class ModeloDulceria:
 
     # ---------------- Proveedores y Pedidos ----------------
     def obtener_proveedores(self):
-        return self._ejecutar_consulta("SELECT id_proveedor AS id, empresa AS nombre, telefono, correo FROM proveedores ORDER BY empresa", fetchall=True) or []
+        return self._ejecutar_consulta(
+            "SELECT id_proveedor AS id, empresa AS nombre, telefono, correo FROM proveedores ORDER BY empresa",
+            fetchall=True,
+        ) or []
 
     def obtener_productos_proveedor(self, id_proveedor):
         return self._ejecutar_consulta("""
@@ -542,14 +762,15 @@ class ModeloDulceria:
             con.rollback()
             return False, f"Error al recibir mercancía: {e}"
         finally:
-            if cur:
-                cur.close()
-            if con.is_connected():
-                con.close()
+            self._cerrar_seguro(con, cur)
 
     def eliminar_proveedor(self, id_proveedor):
         try:
-            self._ejecutar_consulta("DELETE FROM proveedores WHERE id_proveedor = %s", (id_proveedor,))
+            self._ejecutar_consulta(
+                "DELETE FROM proveedores WHERE id_proveedor = %s",
+                (id_proveedor,),
+                invalidar_cache=False,
+            )
             return True
         except Exception as e:
             print(f"Error al eliminar proveedor: {e}")
@@ -558,7 +779,11 @@ class ModeloDulceria:
     def crear_proveedor(self, empresa, telefono, correo):
         query = "INSERT INTO proveedores (empresa, telefono, correo) VALUES (%s, %s, %s)"
         try:
-            self._ejecutar_consulta(query, (empresa.strip(), telefono.strip() or None, correo.strip() or None))
+            self._ejecutar_consulta(
+                query,
+                (empresa.strip(), telefono.strip() or None, correo.strip() or None),
+                invalidar_cache=False,
+            )
             return True, "Proveedor registrado correctamente."
         except Exception as e:
             if "Duplicate entry" in str(e):
@@ -568,7 +793,11 @@ class ModeloDulceria:
     def actualizar_proveedor(self, id_proveedor, empresa, telefono, correo):
         query = "UPDATE proveedores SET empresa=%s, telefono=%s, correo=%s WHERE id_proveedor=%s"
         try:
-            self._ejecutar_consulta(query, (empresa.strip(), telefono.strip() or None, correo.strip() or None, id_proveedor))
+            self._ejecutar_consulta(
+                query,
+                (empresa.strip(), telefono.strip() or None, correo.strip() or None, id_proveedor),
+                invalidar_cache=False,
+            )
             return True, "Proveedor actualizado correctamente."
         except Exception as e:
             if "Duplicate entry" in str(e):
@@ -594,58 +823,110 @@ class ModeloDulceria:
             GROUP BY a.id_apartado, a.nombre_cliente, a.fecha_entrega, a.estado, a.subtotal, a.impuesto
             ORDER BY FIELD(a.estado, 'pendiente', 'liquidado', 'cancelado'), a.fecha_entrega ASC
         """, fetchall=True) or []
+        
+    def abrir_o_recuperar_turno(self, id_usuario, id_caja):
+     con = conectar_bd()
+     cur = None
+     try:
+         cur = con.cursor(dictionary=True, buffered=True)
+         cur.execute(
+             """SELECT id_corte_caja FROM cortes_caja
+                WHERE id_usuario = %s AND estado = 'abierto'
+                ORDER BY id_corte_caja DESC LIMIT 1""",
+             (int(id_usuario),),
+         )
+         existente = cur.fetchone()
+         if existente and existente.get("id_corte_caja"):
+             return int(existente["id_corte_caja"])
+
+         cur.execute(
+             "INSERT INTO cortes_caja (fondo_inicial, id_usuario, id_caja) VALUES (500.00, %s, %s)",
+             (int(id_usuario), int(id_caja)),
+         )
+         nuevo_id = int(cur.lastrowid or 0)
+         con.commit()
+
+         if nuevo_id <= 0:
+             cur.execute(
+                 """SELECT id_corte_caja FROM cortes_caja
+                    WHERE id_usuario = %s AND estado = 'abierto'
+                    ORDER BY id_corte_caja DESC LIMIT 1""",
+                 (int(id_usuario),),
+             )
+             fila = cur.fetchone()
+             nuevo_id = int(fila["id_corte_caja"]) if fila else 0
+
+         if nuevo_id <= 0:
+             raise RuntimeError("No se pudo obtener el ID del turno de caja recién creado.")
+         return nuevo_id
+     except Exception:
+         try:
+             con.rollback()
+         except Exception:
+             pass
+         raise
+     finally:
+         self._cerrar_seguro(con, cur)
+
+    def validar_o_recuperar_turno_activo(self, id_turno_actual, id_usuario):
+        if id_turno_actual and not isinstance(id_turno_actual, bool):
+            fila = self._ejecutar_consulta(
+                "SELECT id_corte_caja FROM cortes_caja WHERE id_corte_caja = %s",
+                (int(id_turno_actual),),
+                fetch=True,
+            )
+            if fila:
+                return int(fila["id_corte_caja"])
+
+        if id_usuario:
+            abierto = self._ejecutar_consulta(
+                """SELECT id_corte_caja FROM cortes_caja
+                    WHERE id_usuario = %s AND estado = 'abierto'
+                    ORDER BY id_corte_caja DESC LIMIT 1""",
+                (int(id_usuario),),
+                fetch=True,
+            )
+            if abierto:
+                return int(abierto["id_corte_caja"])
+        return None
+            
+    
 
     def obtener_resumen_turno_db(self, id_corte_caja):
         if not id_corte_caja:
             return {}
-        info = self._ejecutar_consulta("""
-            SELECT cc.id_corte_caja, cc.fecha_hora_inicio, cc.fondo_inicial, ca.numero_caja
+        fila = self._ejecutar_consulta("""
+            SELECT
+                cc.id_corte_caja,
+                cc.fecha_hora_inicio,
+                cc.fondo_inicial,
+                ca.numero_caja,
+                (SELECT COUNT(*) FROM ventas WHERE id_corte_caja = cc.id_corte_caja) AS num_ventas,
+                (SELECT COALESCE(SUM(subtotal + impuesto), 0) FROM ventas WHERE id_corte_caja = cc.id_corte_caja) AS total_ventas,
+                (SELECT COALESCE(SUM(CASE WHEN id_metodo_pago = 1 THEN monto ELSE 0 END), 0) FROM pagos_ventas WHERE id_corte_caja = cc.id_corte_caja) AS ef_v,
+                (SELECT COALESCE(SUM(CASE WHEN id_metodo_pago IN (2, 3) THEN monto ELSE 0 END), 0) FROM pagos_ventas WHERE id_corte_caja = cc.id_corte_caja) AS tj_v,
+                (SELECT COUNT(*) FROM apartados WHERE id_corte_caja = cc.id_corte_caja) AS num_apartados,
+                (SELECT COALESCE(SUM(CASE WHEN id_metodo_pago = 1 THEN monto ELSE 0 END), 0) FROM pagos_apartados WHERE id_corte_caja = cc.id_corte_caja) AS ef_a,
+                (SELECT COALESCE(SUM(CASE WHEN id_metodo_pago IN (2, 3) THEN monto ELSE 0 END), 0) FROM pagos_apartados WHERE id_corte_caja = cc.id_corte_caja) AS tj_a
             FROM cortes_caja cc
             JOIN cajas ca ON cc.id_caja = ca.id_caja
             WHERE cc.id_corte_caja = %s
         """, (id_corte_caja,), fetch=True) or {}
 
-        ventas_turno = self._ejecutar_consulta("""
-            SELECT COUNT(*) AS num_ventas,
-                   COALESCE(SUM(subtotal + impuesto), 0) AS total_ventas
-            FROM ventas
-            WHERE id_corte_caja = %s
-        """, (id_corte_caja,), fetch=True) or {}
-
-        pagos_v = self._ejecutar_consulta("""
-            SELECT COALESCE(SUM(CASE WHEN id_metodo_pago = 1 THEN monto ELSE 0 END), 0) AS efectivo,
-                   COALESCE(SUM(CASE WHEN id_metodo_pago IN (2, 3) THEN monto ELSE 0 END), 0) AS tarjeta
-            FROM pagos_ventas
-            WHERE id_corte_caja = %s
-        """, (id_corte_caja,), fetch=True) or {}
-
-        ap_turno = self._ejecutar_consulta("""
-            SELECT COUNT(*) AS num_apartados
-            FROM apartados
-            WHERE id_corte_caja = %s
-        """, (id_corte_caja,), fetch=True) or {}
-
-        pagos_a = self._ejecutar_consulta("""
-            SELECT COALESCE(SUM(CASE WHEN id_metodo_pago = 1 THEN monto ELSE 0 END), 0) AS efectivo,
-                   COALESCE(SUM(CASE WHEN id_metodo_pago IN (2, 3) THEN monto ELSE 0 END), 0) AS tarjeta
-            FROM pagos_apartados
-            WHERE id_corte_caja = %s
-        """, (id_corte_caja,), fetch=True) or {}
-
-        fondo = float(info.get("fondo_inicial") or 0.0)
-        ef_v = float(pagos_v.get("efectivo") or 0.0)
-        tj_v = float(pagos_v.get("tarjeta") or 0.0)
-        ef_a = float(pagos_a.get("efectivo") or 0.0)
-        tj_a = float(pagos_a.get("tarjeta") or 0.0)
+        fondo = float(fila.get("fondo_inicial") or 0.0)
+        ef_v = float(fila.get("ef_v") or 0.0)
+        tj_v = float(fila.get("tj_v") or 0.0)
+        ef_a = float(fila.get("ef_a") or 0.0)
+        tj_a = float(fila.get("tj_a") or 0.0)
 
         return {
             "id_corte_caja": id_corte_caja,
-            "numero_caja": info.get("numero_caja", "N/D"),
-            "fecha_hora_inicio": info.get("fecha_hora_inicio"),
+            "numero_caja": fila.get("numero_caja", "N/D"),
+            "fecha_hora_inicio": fila.get("fecha_hora_inicio"),
             "fondo_inicial": round(fondo, 2),
-            "num_ventas": int(ventas_turno.get("num_ventas") or 0),
-            "total_ventas": round(float(ventas_turno.get("total_ventas") or 0.0), 2),
-            "num_apartados": int(ap_turno.get("num_apartados") or 0),
+            "num_ventas": int(fila.get("num_ventas") or 0),
+            "total_ventas": round(float(fila.get("total_ventas") or 0.0), 2),
+            "num_apartados": int(fila.get("num_apartados") or 0),
             "efectivo_ventas": round(ef_v, 2),
             "tarjeta_ventas": round(tj_v, 2),
             "efectivo_apartados": round(ef_a, 2),

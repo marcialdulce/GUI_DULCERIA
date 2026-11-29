@@ -74,7 +74,7 @@ class PanelTickets(tk.Frame):
 
         def _worker():
             try:
-                ventas = self.controlador.repo_ventas.obtener_todas() or []
+                ventas = self.controlador.obtener_tickets_visibles() or []
                 ventas.sort(key=lambda v: v.get("fecha", ""), reverse=True)
                 self.after(0, lambda: self._aplicar_tickets(ventas, None))
             except Exception as exc:
