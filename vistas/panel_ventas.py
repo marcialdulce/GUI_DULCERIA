@@ -336,4 +336,84 @@ class PanelVentas(tk.Frame):
         self.dibujar_ticket(self.controlador.modelo.ticket_actual, mantener_marcado=self._producto_marcado)
 
     def _quitar_seleccionado(self):
-        nombre = self._
+        nombre = self._nombre_marcado()
+        if not nombre:
+            return
+        self.controlador.quitar_del_ticket(nombre)
+        self._producto_marcado = None
+        self.dibujar_ticket(self.controlador.modelo.ticket_actual)
+
+    def _continuar_a_cobros(self):
+        if not self.controlador.modelo.ticket_actual:
+            messagebox.showwarning("Carrito vacío", "Agrega al menos un producto antes de pasar a cobros.")
+            return
+        if self.ir_a_cobros:
+            self.ir_a_cobros()
+
+    def dibujar_ticket(self, carrito, mantener_marcado=None):
+        for fila in self.tabla_ticket.get_children():
+            self.tabla_ticket.delete(fila)
+
+        encontrado = False
+        for item in carrito:
+            nombre_prod = item.get("producto") or item.get("nombre") or "Desconocido"
+            es_marcado = bool(mantener_marcado and nombre_prod == mantener_marcado)
+            if es_marcado:
+                encontrado = True
+            self.tabla_ticket.insert(
+                "",
+                "end",
+                values=("☑" if es_marcado else "☐", nombre_prod, item["cantidad"], f"${float(item['subtotal']):.2f}"),
+                tags=("marcado",) if es_marcado else (),
+            )
+
+        if not encontrado:
+            self._producto_marcado = None
+
+        subtotal, iva, total = self.controlador.obtener_desglose_ticket()
+        self.label_subtotal.config(text=f"${subtotal:.2f}")
+        self.label_iva.config(text=f"${iva:.2f}")
+        self.label_total.config(text=f"${total:.2f}")
+
+    def refrescar_pantalla(self, forzar=False):
+        if forzar:
+            self.controlador.modelo.invalidar_inventario()
+
+        if self.controlador.inventario_en_cache():
+            productos, carrito, _ = self.controlador.obtener_datos_ventas()
+            self.dibujar_catalogo(productos)
+            self.dibujar_ticket(carrito, mantener_marcado=self._producto_marcado)
+            return
+
+        self._mostrar_cargando_catalogo()
+
+        def worker():
+            productos, carrito, _ = self.controlador.obtener_datos_ventas()
+            if self.winfo_exists():
+                self.after(0, lambda: self._pintar_desde_hilo(productos, carrito))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pintar_desde_hilo(self, productos, carrito):
+        if not self.winfo_exists():
+            return
+        self.dibujar_catalogo(productos)
+        self.dibujar_ticket(carrito, mantener_marcado=self._producto_marcado)
+
+    def limpiar_carrito(self):
+        if not self.controlador.modelo.ticket_actual:
+            return
+        if messagebox.askyesno("Limpiar Carrito", "¿Estás seguro de vaciar el carrito actual? (Aún no se ha cobrado)"):
+            self._producto_marcado = None
+            self.controlador.vaciar_ticket_actual()
+            self.dibujar_ticket(self.controlador.modelo.ticket_actual)
+
+    def _activar_scroll(self, _event=None):
+        self.canvas_productos.bind_all("<MouseWheel>", self._on_mousewheel)
+
+    def _desactivar_scroll(self, _event=None):
+        self.canvas_productos.unbind_all("<MouseWheel>")
+
+    def _on_mousewheel(self, event):
+        if self.canvas_productos.winfo_exists():
+            self.canvas_productos.yview_scroll(int(-1 * (event.delta / 120)), "units")
