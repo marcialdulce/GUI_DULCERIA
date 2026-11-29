@@ -22,7 +22,9 @@ ICON_ALERTA = getattr(ICONS, "WARNING_AMBER_ROUNDED", getattr(ICONS, "WARNING", 
 COLOR_MARCA = "#C2284E"
 COLOR_FONDO = "#FFF8F5"
 COLOR_AMARILLO = "#F4D03F"
+COLOR_AMBAR = "#D68910"
 COLOR_VERDE = "#27AE60"
+COLOR_VERDE_OSC = "#1E8449"
 COLOR_ROJO = "#C0392B"
 COLOR_AZUL = "#3A8D96"
 COLOR_MORADO = "#8E44AD"
@@ -47,6 +49,10 @@ NOMBRES_METODO = {
     3: "Tarjeta crédito",
 }
 ESTADO_SIN_FACTURA = "Sin Factura"
+ESTADO_CORRECTO = "CORRECTO"
+ESTADO_FALTANTE = "FALTANTE"
+ESTADO_SOBRANTE = "SOBRANTE"
+
 TXT_ACTUALIZAR = "ACTUALIZAR"
 TXT_DESCARGAR_PDF = "DESCARGAR PDF"
 TXT_CERRAR = "Cerrar"
@@ -277,10 +283,22 @@ class AppMovil:
                 dlg.open = False
                 self.safe_update()
 
+    @staticmethod
+    def _esperar_minimo(inicio, segundos):
+        restante = segundos - (time.monotonic() - inicio)
+        if restante > 0:
+            time.sleep(restante)
+
     def _abrir_modal_carga(self, titulo, mensaje):
         dlg = ft.AlertDialog(
             modal=True,
-            title=ft.Text(titulo, size=16, weight=ft.FontWeight.BOLD, color=COLOR_MARCA, text_align=ft.TextAlign.CENTER),
+            title=ft.Text(
+                titulo,
+                size=16,
+                weight=ft.FontWeight.BOLD,
+                color=COLOR_MARCA,
+                text_align=ft.TextAlign.CENTER,
+            ),
             content=ft.Column(
                 tight=True,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -315,11 +333,14 @@ class AppMovil:
         self._detener_latido.set()
 
     def obtener_ventas_del_turno(self, id_turno):
-      if not id_turno:
-          return []
-      if hasattr(self.repo_ventas, "obtener_por_turno"):
-          return self.repo_ventas.obtener_por_turno(id_turno, solo_hoy=True) or []
-      return self._consultar_ventas_turno_respaldo(id_turno)
+        if not id_turno:
+            return []
+        if hasattr(self.repo_ventas, "obtener_por_turno"):
+            try:
+                return self.repo_ventas.obtener_por_turno(id_turno, solo_hoy=True) or []
+            except TypeError:
+                return self.repo_ventas.obtener_por_turno(id_turno) or []
+        return self._consultar_ventas_turno_respaldo(id_turno)
 
     def _consultar_ventas_turno_respaldo(self, id_turno):
         rows = self.modelo._ejecutar_consulta(
@@ -333,7 +354,7 @@ class AppMovil:
                    f.folio AS folio_factura
             FROM ventas v
             LEFT JOIN facturas f ON v.id_venta = f.id_venta
-            WHERE v.id_corte_caja = %s
+            WHERE v.id_corte_caja = %s AND DATE(v.fecha_hora) = CURDATE()
             ORDER BY v.id_venta DESC
             """,
             (id_turno,),
@@ -499,6 +520,8 @@ class AppMovil:
         self.mostrar_aviso(f"Factura guardada en: {ruta_pdf}", COLOR_VERDE)
 
     def _abrir_o_recuperar_turno(self, id_usuario, num_caja):
+        if hasattr(self.modelo, "abrir_o_recuperar_turno"):
+            return self.modelo.abrir_o_recuperar_turno(id_usuario, num_caja)
         corte = self.modelo._ejecutar_consulta(
             """SELECT id_corte_caja FROM cortes_caja
                WHERE id_usuario = %s AND estado = 'abierto'
@@ -507,12 +530,58 @@ class AppMovil:
             fetch=True,
         )
         if corte:
-            return corte["id_corte_caja"]
-        return self.modelo._ejecutar_consulta(
-            "INSERT INTO cortes_caja (fondo_inicial, id_usuario, id_caja) VALUES (500.00, %s, %s)",
-            (id_usuario, num_caja),
-            invalidar_cache=False,
+            return int(corte["id_corte_caja"])
+        return int(
+            self.modelo._ejecutar_consulta(
+                "INSERT INTO cortes_caja (fondo_inicial, id_usuario, id_caja) VALUES (500.00, %s, %s)",
+                (id_usuario, num_caja),
+                invalidar_cache=False,
+            )
         )
+
+    def _autenticar_cajero_db(self, usuario, password, caja_str):
+        user_data = self.modelo.validar_usuario(usuario, password)
+        if not user_data:
+            return None, "Usuario o contraseña incorrectos."
+
+        rol = user_data.get("nombre_rol") or self.modelo.obtener_rol(user_data["id_rol"])
+        if rol.strip().lower() != "cajero":
+            return None, "Acceso exclusivo para Cajeros. Usa la versión de escritorio."
+
+        id_turno = self._abrir_o_recuperar_turno(user_data["id_usuario"], int(caja_str or 1))
+        _ = self.modelo.inventario
+        self.modelo.registrar_actividad_usuario(user_data["id_usuario"], self.plataforma)
+        return (user_data["id_usuario"], rol, id_turno), None
+
+    def _ejecutar_login_en_hilo(self, usuario, password, caja_str, dlg_carga):
+        inicio = time.monotonic()
+        try:
+            datos_ok, error_msg = self._autenticar_cajero_db(usuario, password, caja_str)
+        except Exception as ex:
+            datos_ok, error_msg = None, f"Error de conexión con la base de datos: {ex}"
+
+        self._esperar_minimo(inicio, 0.8)
+        self.cerrar_dialogo(dlg_carga)
+        self._accion_en_curso = False
+
+        if error_msg:
+            self.mostrar_aviso(error_msg, COLOR_ROJO)
+            return
+
+        id_usr, rol_ok, id_turno = datos_ok
+        self.usuario = usuario
+        self.id_usuario = id_usr
+        self.rol = rol_ok
+        self.id_turno = id_turno
+        self.ventas_turno_cache = None
+        self.datos_factura = None
+        self.ultimo_comprobante = None
+        self.pagos.clear()
+        self.modelo.ticket_actual.clear()
+
+        self._iniciar_latido_online()
+        self.cargar_layout_principal()
+        self.mostrar_aviso(f"Turno #{id_turno} activo - {usuario}", COLOR_VERDE)
 
     def _procesar_login(self, usuario, password, caja_str):
         if self._accion_en_curso:
@@ -526,56 +595,11 @@ class AppMovil:
             "Iniciando sesión",
             "Verificando credenciales y cargando caja...",
         )
-
-        def worker():
-            inicio = time.monotonic()
-            error_msg = None
-            datos_ok = None
-
-            try:
-                user_data = self.modelo.validar_usuario(usuario, password)
-                if not user_data:
-                    error_msg = "Usuario o contraseña incorrectos."
-                else:
-                    rol = user_data.get("nombre_rol") or self.modelo.obtener_rol(user_data["id_rol"])
-                    if rol.strip().lower() != "cajero":
-                        error_msg = "Acceso exclusivo para Cajeros. Usa la versión de escritorio."
-                    else:
-                        id_turno = self._abrir_o_recuperar_turno(user_data["id_usuario"], int(caja_str or 1))
-                        # Precarga inventario y registra presencia en línea antes de entrar
-                        _ = self.modelo.inventario
-                        self.modelo.registrar_actividad_usuario(user_data["id_usuario"], self.plataforma)
-                        datos_ok = (user_data["id_usuario"], rol, id_turno)
-            except Exception as ex:
-                error_msg = f"Error de conexión con la base de datos: {ex}"
-
-            transcurrido = time.monotonic() - inicio
-            if transcurrido < 0.8:
-                time.sleep(0.8 - transcurrido)
-
-            self.cerrar_dialogo(dlg_carga)
-            self._accion_en_curso = False
-
-            if error_msg:
-                self.mostrar_aviso(error_msg, COLOR_ROJO)
-                return
-
-            id_usr, rol_ok, id_turno = datos_ok
-            self.usuario = usuario
-            self.id_usuario = id_usr
-            self.rol = rol_ok
-            self.id_turno = id_turno
-            self.ventas_turno_cache = None
-            self.datos_factura = None
-            self.ultimo_comprobante = None
-            self.pagos.clear()
-            self.modelo.ticket_actual.clear()
-
-            self._iniciar_latido_online()
-            self.cargar_layout_principal()
-            self.mostrar_aviso(f"Turno #{id_turno} activo - {usuario}", COLOR_VERDE)
-
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(
+            target=self._ejecutar_login_en_hilo,
+            args=(usuario, password, caja_str, dlg_carga),
+            daemon=True,
+        ).start()
 
     def mostrar_login(self):
         self._detener_latido_online()
@@ -787,8 +811,33 @@ class AppMovil:
                 lista_prods.controls.append(self._tarjeta_producto(prod, on_agregar))
         self.safe_update()
 
+    def _recargar_catalogo_async(self, lista_prods, txt_buscar, on_agregar):
+        lista_prods.controls.clear()
+        lista_prods.controls.append(
+            ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=10,
+                controls=[
+                    ft.ProgressRing(width=20, height=20, stroke_width=3, color=COLOR_MARCA),
+                    ft.Text("Actualizando catálogo...", size=13, color=COLOR_TEXTO_SEC),
+                ],
+            )
+        )
+        self.safe_update()
+
+        def worker():
+            try:
+                self.modelo.invalidar_inventario()
+                _ = self.modelo.inventario
+                if self.vista_actual == 0:
+                    self._pintar_catalogo(lista_prods, txt_buscar.value, on_agregar)
+            except Exception as exc:
+                self.mostrar_aviso(f"No se pudo actualizar el catálogo: {exc}", COLOR_ROJO)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def vista_punto_venta(self):
-        txt_buscar = ft.TextField(label="Buscar producto (nombre o código)", bgcolor=COLOR_BLANCO, dense=True)
+        txt_buscar = ft.TextField(label="Buscar producto (nombre o código)", bgcolor=COLOR_BLANCO, dense=True, expand=True)
         lista_prods = ft.Column(spacing=6)
         lista_carrito = ft.Column(spacing=6)
         lbl_desglose = ft.Text("", size=12, color=COLOR_TEXTO_SEC)
@@ -797,16 +846,18 @@ class AppMovil:
         def refrescar_carrito():
             self._pintar_carrito(lista_carrito, lbl_desglose, lbl_total, refrescar_carrito)
 
+        def on_agregar(prod):
+            self._agregar_item_carrito(prod, refrescar_carrito)
+
         def refrescar_catalogo(_=None):
-            self._pintar_catalogo(
-                lista_prods,
-                txt_buscar.value,
-                lambda prod: self._agregar_item_carrito(prod, refrescar_carrito),
-            )
+            self._pintar_catalogo(lista_prods, txt_buscar.value, on_agregar)
 
         txt_buscar.on_change = refrescar_catalogo
-        refrescar_catalogo()
         refrescar_carrito()
+        if getattr(self.modelo, "_cache_inventario", None) is None:
+            self._recargar_catalogo_async(lista_prods, txt_buscar, on_agregar)
+        else:
+            refrescar_catalogo()
 
         panel_carrito = ft.Container(
             col={"xs": 12, "md": 6},
@@ -852,7 +903,19 @@ class AppMovil:
             content=ft.Column(
                 spacing=8,
                 controls=[
-                    ft.Text("Catálogo de Productos", weight=ft.FontWeight.BOLD, size=16, color=COLOR_MARCA),
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Text("Catálogo de Productos", weight=ft.FontWeight.BOLD, size=16, color=COLOR_MARCA),
+                            crear_boton(
+                                TXT_ACTUALIZAR,
+                                on_click=lambda _: self._recargar_catalogo_async(lista_prods, txt_buscar, on_agregar),
+                                bgcolor=COLOR_AZUL,
+                                color=COLOR_BLANCO,
+                            ),
+                        ],
+                    ),
                     txt_buscar,
                     lista_prods,
                 ],
@@ -907,6 +970,51 @@ class AppMovil:
         )
         self.abrir_dialogo(dlg_fac)
 
+    def _ejecutar_cobro_en_hilo(self, datos_cobro, dlg_carga, on_actualizado):
+        inicio = time.monotonic()
+        resumen = None
+        err = None
+        try:
+            resumen = self.repo_ventas.registrar(
+                datos_cobro["carrito"],
+                datos_cobro["pagos"],
+                self.id_turno,
+                datos_factura=datos_cobro["factura"],
+            )
+            self.modelo.invalidar_inventario()
+            with contextlib.suppress(Exception):
+                _ = self.modelo.inventario
+        except Exception as ex:
+            err = str(ex)
+
+        self._esperar_minimo(inicio, 0.55)
+        self.cerrar_dialogo(dlg_carga)
+        self._accion_en_curso = False
+
+        if err:
+            self.mostrar_aviso(f"Error al cobrar: {err}", COLOR_ROJO)
+            return
+
+        self.ultimo_comprobante = {"venta": resumen, "factura": datos_cobro["factura"]}
+        self.modelo.ticket_actual.clear()
+        self.pagos.clear()
+        self.datos_factura = None
+        self.ventas_turno_cache = None
+        on_actualizado()
+        self.mostrar_aviso(f"Venta {resumen['folio']} registrada. Cambio: ${resumen['cambio']:.2f}", COLOR_VERDE)
+
+    def _iniciar_cobro_confirmado(self, dlg_conf, datos_cobro, on_actualizado):
+        if self._accion_en_curso:
+            return
+        self._accion_en_curso = True
+        self.cerrar_dialogo(dlg_conf)
+        dlg_carga = self._abrir_modal_carga("Procesando venta", "Registrando cobro e inventario...")
+        threading.Thread(
+            target=self._ejecutar_cobro_en_hilo,
+            args=(datos_cobro, dlg_carga, on_actualizado),
+            daemon=True,
+        ).start()
+
     def _confirmar_cobro(self, on_actualizado):
         if self._accion_en_curso:
             return
@@ -922,56 +1030,17 @@ class AppMovil:
 
         factura_actual = self.datos_factura.copy() if self.datos_factura else None
         carrito_copia = [dict(i) for i in self.modelo.ticket_actual]
-        pagos_copia = [dict(p) for p in self.pagos]
+        datos_cobro = {
+            "carrito": carrito_copia,
+            "pagos": [dict(p) for p in self.pagos],
+            "factura": factura_actual,
+        }
         detalle_items = "\n".join(
             f"- {i['producto']} x{i['cantidad']} (${float(i['subtotal']):.2f})"
             for i in carrito_copia
         )
-
-        def ejecutar_cobro(_):
-            if self._accion_en_curso:
-                return
-            self._accion_en_curso = True
-            self.cerrar_dialogo(dlg_conf)
-            dlg_carga = self._abrir_modal_carga("Procesando venta", "Registrando cobro e inventario...")
-
-            def worker():
-                inicio = time.monotonic()
-                resumen = None
-                err = None
-                try:
-                    resumen = self.repo_ventas.registrar(
-                        carrito_copia,
-                        pagos_copia,
-                        self.id_turno,
-                        datos_factura=factura_actual,
-                    )
-                    self.modelo.invalidar_inventario()
-                except Exception as ex:
-                    err = str(ex)
-
-                transcurrido = time.monotonic() - inicio
-                if transcurrido < 0.55:
-                    time.sleep(0.55 - transcurrido)
-
-                self.cerrar_dialogo(dlg_carga)
-                self._accion_en_curso = False
-
-                if err:
-                    self.mostrar_aviso(f"Error al cobrar: {err}", COLOR_ROJO)
-                    return
-
-                self.ultimo_comprobante = {"venta": resumen, "factura": factura_actual}
-                self.modelo.ticket_actual.clear()
-                self.pagos.clear()
-                self.datos_factura = None
-                self.ventas_turno_cache = None
-                on_actualizado()
-                self.mostrar_aviso(f"Venta {resumen['folio']} registrada. Cambio: ${resumen['cambio']:.2f}", COLOR_VERDE)
-
-            threading.Thread(target=worker, daemon=True).start()
-
         rfc_texto = factura_actual["rfc"] if factura_actual else "No solicitada"
+
         dlg_conf = ft.AlertDialog(
             modal=True,
             title=ft.Text("Confirmar Venta"),
@@ -995,11 +1064,17 @@ class AppMovil:
                     ),
                 ],
             ),
-            actions=[
-                ft.TextButton(content=ft.Text("Revisar"), on_click=lambda _: self.cerrar_dialogo(dlg_conf)),
-                crear_boton("Confirmar y Emitir", on_click=ejecutar_cobro, bgcolor=COLOR_VERDE, color=COLOR_BLANCO),
-            ],
+            actions=[],
         )
+        dlg_conf.actions = [
+            ft.TextButton(content=ft.Text("Revisar"), on_click=lambda _: self.cerrar_dialogo(dlg_conf)),
+            crear_boton(
+                "Confirmar y Emitir",
+                on_click=lambda _: self._iniciar_cobro_confirmado(dlg_conf, datos_cobro, on_actualizado),
+                bgcolor=COLOR_VERDE,
+                color=COLOR_BLANCO,
+            ),
+        ]
         self.abrir_dialogo(dlg_conf)
 
     def _quitar_pago(self, indice, on_refrescar):
@@ -1277,20 +1352,20 @@ class AppMovil:
     def vista_tickets(self):
         lista_tickets = ft.Column(spacing=8)
         id_turno = self.id_turno
-        lbl_estado = ft.Text(f"Cargando tickets del Turno #{id_turno}...", size=13, color=COLOR_TEXTO_SEC)
+        lbl_estado = ft.Text(f"Cargando tickets de hoy (Turno #{id_turno})...", size=13, color=COLOR_TEXTO_SEC)
 
         def pintar_tickets(ventas):
             lista_tickets.controls.clear()
             if not ventas:
-                lbl_estado.value = f"Aún no hay tickets emitidos en el Turno #{id_turno}."
+                lbl_estado.value = f"Aún no hay tickets emitidos hoy en el Turno #{id_turno}."
             else:
-                lbl_estado.value = f"Turno #{id_turno} - Tickets emitidos: {len(ventas)}"
+                lbl_estado.value = f"Turno #{id_turno} (Hoy) - Tickets emitidos: {len(ventas)}"
                 for venta in ventas:
                     lista_tickets.controls.append(self._tarjeta_ticket(venta))
             self.safe_update()
 
         def on_cargando():
-            lbl_estado.value = f"Consultando tickets del Turno #{id_turno}..."
+            lbl_estado.value = f"Consultando tickets de hoy (Turno #{id_turno})..."
             lista_tickets.controls.clear()
             self.safe_update()
 
@@ -1310,7 +1385,7 @@ class AppMovil:
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Text("Tickets del Turno", weight=ft.FontWeight.BOLD, size=17, color=COLOR_MARCA),
+                        ft.Text("Tickets de Hoy", weight=ft.FontWeight.BOLD, size=17, color=COLOR_MARCA),
                         crear_boton(TXT_ACTUALIZAR, on_click=lambda _: recargar(forzar=True), bgcolor=COLOR_AZUL, color=COLOR_BLANCO),
                     ],
                 ),
@@ -1363,18 +1438,18 @@ class AppMovil:
             dense=True,
             expand=True,
         )
-        lbl_info = ft.Text(f"Ventas del Turno #{id_turno}", size=13, weight=ft.FontWeight.BOLD, color=COLOR_AZUL)
+        lbl_info = ft.Text(f"Ventas de hoy (Turno #{id_turno})", size=13, weight=ft.FontWeight.BOLD, color=COLOR_AZUL)
         lista_hist = ft.Column(spacing=6)
 
         def pintar_historial(ventas):
             q = (txt_filtro.value or "").strip().lower()
             filtradas = [v for v in ventas if self._coincide_filtro_venta(v, q)] if q else ventas[:]
-            lbl_info.value = f"Turno #{id_turno} - Operaciones registradas: {len(filtradas)}"
+            lbl_info.value = f"Turno #{id_turno} (Hoy) - Operaciones registradas: {len(filtradas)}"
 
             lista_hist.controls.clear()
             if not filtradas:
                 lista_hist.controls.append(
-                    ft.Text("No hay ventas registradas en este turno con ese criterio.", size=13, color=COLOR_TEXTO_SUAVE)
+                    ft.Text("No hay ventas registradas hoy en este turno con ese criterio.", size=13, color=COLOR_TEXTO_SUAVE)
                 )
             else:
                 for venta in filtradas:
@@ -1382,7 +1457,7 @@ class AppMovil:
             self.safe_update()
 
         def on_cargando():
-            lbl_info.value = f"Consultando ventas del Turno #{id_turno}..."
+            lbl_info.value = f"Consultando ventas de hoy (Turno #{id_turno})..."
             lista_hist.controls.clear()
             self.safe_update()
 
@@ -1403,7 +1478,7 @@ class AppMovil:
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Text("Historial del Turno", weight=ft.FontWeight.BOLD, size=17, color=COLOR_MARCA),
+                        ft.Text("Historial de Hoy", weight=ft.FontWeight.BOLD, size=17, color=COLOR_MARCA),
                         crear_boton(TXT_ACTUALIZAR, on_click=lambda _: cargar_historial(forzar=True), bgcolor=COLOR_AZUL, color=COLOR_BLANCO),
                     ],
                 ),
@@ -1416,6 +1491,61 @@ class AppMovil:
                 lbl_info,
                 lista_hist,
             ],
+        )
+
+    def _bloque_estado_cierre(self, estado_corte):
+        if estado_corte == ESTADO_FALTANTE:
+            return ft.Container(
+                bgcolor="#FDEDEC",
+                border=borde_all(1, COLOR_ROJO),
+                border_radius=8,
+                padding=10,
+                content=ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                    controls=[
+                        ft.Icon(ICON_ALERTA, color=COLOR_ROJO, size=22),
+                        ft.Text(
+                            "Se detectó un faltante en caja. El detalle del corte fue enviado al panel del administrador.",
+                            size=13,
+                            color=COLOR_ROJO,
+                            weight=ft.FontWeight.BOLD,
+                            expand=True,
+                        ),
+                    ],
+                ),
+            )
+        if estado_corte == ESTADO_SOBRANTE:
+            return ft.Container(
+                bgcolor="#FEF9E7",
+                border=borde_all(1, COLOR_AMBAR),
+                border_radius=8,
+                padding=10,
+                content=ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                    controls=[
+                        ft.Icon(ICON_ALERTA, color=COLOR_AMBAR, size=22),
+                        ft.Text(
+                            "Se detectó un sobrante en caja. El detalle fue enviado al panel del administrador.",
+                            size=13,
+                            color="#9A7D0A",
+                            weight=ft.FontWeight.BOLD,
+                            expand=True,
+                        ),
+                    ],
+                ),
+            )
+        return ft.Container(
+            bgcolor="#EAFAF1",
+            border=borde_all(1, COLOR_VERDE),
+            border_radius=8,
+            padding=10,
+            content=ft.Text(
+                "Corte registrado correctamente y notificado al administrador.",
+                size=13,
+                color=COLOR_VERDE_OSC,
+            ),
         )
 
     def _mostrar_resultado_cierre(self, contado, estado_corte):
@@ -1439,68 +1569,8 @@ class AppMovil:
                     ],
                 ),
             ),
+            self._bloque_estado_cierre(estado_corte),
         ]
-
-        if estado_corte == "FALTANTE":
-            bloques.append(
-                ft.Container(
-                    bgcolor="#FDEDEC",
-                    border=borde_all(1, COLOR_ROJO),
-                    border_radius=8,
-                    padding=10,
-                    content=ft.Row(
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
-                        controls=[
-                            ft.Icon(ICON_ALERTA, color=COLOR_ROJO, size=22),
-                            ft.Text(
-                                "Se detectó un faltante en caja. El detalle del corte fue enviado al panel del administrador.",
-                                size=13,
-                                color=COLOR_ROJO,
-                                weight=ft.FontWeight.BOLD,
-                                expand=True,
-                            ),
-                        ],
-                    ),
-                )
-            )
-        elif estado_corte == "SOBRANTE":
-            bloques.append(
-                ft.Container(
-                    bgcolor="#FEF9E7",
-                    border=borde_all(1, "#D68910"),
-                    border_radius=8,
-                    padding=10,
-                    content=ft.Row(
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
-                        controls=[
-                            ft.Icon(ICON_ALERTA, color="#D68910", size=22),
-                            ft.Text(
-                                "Se detectó un sobrante en caja. El detalle fue enviado al panel del administrador.",
-                                size=13,
-                                color="#9A7D0A",
-                                weight=ft.FontWeight.BOLD,
-                                expand=True,
-                            ),
-                        ],
-                    ),
-                )
-            )
-        else:
-            bloques.append(
-                ft.Container(
-                    bgcolor="#EAFAF1",
-                    border=borde_all(1, COLOR_VERDE),
-                    border_radius=8,
-                    padding=10,
-                    content=ft.Text(
-                        "Corte registrado correctamente y notificado al administrador.",
-                        size=13,
-                        color="#1E8449",
-                    ),
-                )
-            )
 
         def salir_a_login(_):
             self.cerrar_dialogo(dlg_cierre)
@@ -1515,6 +1585,71 @@ class AppMovil:
             ],
         )
         self.abrir_dialogo(dlg_cierre)
+
+    @staticmethod
+    def _clasificar_estado_corte(diferencia):
+        if diferencia < -0.005:
+            return ESTADO_FALTANTE
+        if diferencia > 0.005:
+            return ESTADO_SOBRANTE
+        return ESTADO_CORRECTO
+
+    def _guardar_cierre_en_bd(self, datos):
+        resumen_actual = self.modelo.obtener_resumen_turno_db(datos["id_turno"]) or {}
+        fondo = float(resumen_actual.get("fondo_inicial") or datos["fondo_inicial"])
+        efectivo_esperado = float(resumen_actual.get("efectivo_esperado") or fondo)
+        diferencia = round(datos["contado"] - efectivo_esperado, 2)
+        estado_corte = self._clasificar_estado_corte(diferencia)
+
+        self.modelo._ejecutar_consulta(
+            "UPDATE cortes_caja SET fecha_hora_fin=NOW(), efectivo_contado=%s, estado='cerrado' WHERE id_corte_caja=%s",
+            (datos["contado"], datos["id_turno"]),
+            invalidar_cache=False,
+        )
+        self.modelo.registrar_notificacion_corte(
+            id_corte_caja=datos["id_turno"],
+            numero_caja=resumen_actual.get("numero_caja", "N/D"),
+            nombre_cajero=datos["usuario"],
+            monto_inicial=fondo,
+            monto_esperado=efectivo_esperado,
+            monto_real=datos["contado"],
+            plataforma=datos["plataforma"],
+        )
+        if datos["id_usuario"]:
+            with contextlib.suppress(Exception):
+                self.modelo._ejecutar_consulta(
+                    "UPDATE usuarios SET ultima_actividad = NULL, plataforma_actual = NULL WHERE id_usuario = %s",
+                    (datos["id_usuario"],),
+                    invalidar_cache=False,
+                )
+        return estado_corte
+
+    def _ejecutar_cierre_en_hilo(self, datos, dlg_carga):
+        inicio = time.monotonic()
+        err = None
+        estado_corte = ESTADO_CORRECTO
+        try:
+            estado_corte = self._guardar_cierre_en_bd(datos)
+        except Exception as ex:
+            err = str(ex)
+
+        self._esperar_minimo(inicio, 0.9)
+        self.cerrar_dialogo(dlg_carga)
+        self._accion_en_curso = False
+
+        if err:
+            self.mostrar_aviso(f"Error al registrar el cierre: {err}", COLOR_ROJO)
+            return
+
+        self._detener_latido_online()
+        self.modelo.ticket_actual.clear()
+        self.pagos.clear()
+        self.datos_factura = None
+        self.ultimo_comprobante = None
+        self.id_turno = None
+        self.id_usuario = None
+        self.ventas_turno_cache = None
+        self._mostrar_resultado_cierre(datos["contado"], estado_corte)
 
     def _procesar_cierre_caja(self, monto_str, fondo_inicial):
         if self._accion_en_curso:
@@ -1532,72 +1667,89 @@ class AppMovil:
             "Realizando corte de caja",
             "Guardando cierre y enviando reporte a administración...",
         )
+        datos_cierre = {
+            "id_turno": self.id_turno,
+            "usuario": self.usuario,
+            "id_usuario": self.id_usuario,
+            "plataforma": self.plataforma,
+            "contado": contado,
+            "fondo_inicial": fondo_inicial,
+        }
+        threading.Thread(
+            target=self._ejecutar_cierre_en_hilo,
+            args=(datos_cierre, dlg_carga),
+            daemon=True,
+        ).start()
 
-        id_turno = self.id_turno
-        usuario_cierre = self.usuario
-        id_usr = self.id_usuario
-        plat = self.plataforma
+    def _construir_formulario_cierre(self, id_turno, resumen):
+        txt_efectivo = ft.TextField(
+            label="Efectivo físico contado ($)",
+            hint_text="Ejemplo: 500.00",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            bgcolor=COLOR_BLANCO,
+        )
+        inicio = resumen.get("fecha_hora_inicio")
+        inicio_str = inicio.strftime("%d/%m/%Y %H:%M:%S") if hasattr(inicio, "strftime") else str(inicio or "N/D")
+        fondo_inicial = float(resumen.get("fondo_inicial") or 500.0)
+        num_ventas = int(resumen.get("num_ventas") or 0)
 
-        def worker():
-            inicio = time.monotonic()
-            err = None
-            estado_corte = "CORRECTO"
-            try:
-                resumen_actual = self.modelo.obtener_resumen_turno_db(id_turno) or {}
-                fondo = float(resumen_actual.get("fondo_inicial") or fondo_inicial)
-                efectivo_esperado = float(resumen_actual.get("efectivo_esperado") or fondo)
-                diferencia = round(contado - efectivo_esperado, 2)
-                if diferencia < -0.005:
-                    estado_corte = "FALTANTE"
-                elif diferencia > 0.005:
-                    estado_corte = "SOBRANTE"
+        filas = [
+            ("Usuario / Rol:", f"{self.usuario} ({self.rol})"),
+            ("Caja / Turno:", f"{resumen.get('numero_caja', 'N/D')} (Corte #{id_turno})"),
+            ("Inicio de turno:", inicio_str),
+            ("Fondo inicial de caja:", f"${fondo_inicial:,.2f}"),
+            ("Operaciones realizadas:", f"{num_ventas} venta(s)"),
+        ]
 
-                self.modelo._ejecutar_consulta(
-                    "UPDATE cortes_caja SET fecha_hora_fin=NOW(), efectivo_contado=%s, estado='cerrado' WHERE id_corte_caja=%s",
-                    (contado, id_turno),
-                    invalidar_cache=False,
-                )
-                self.modelo.registrar_notificacion_corte(
-                    id_corte_caja=id_turno,
-                    numero_caja=resumen_actual.get("numero_caja", "N/D"),
-                    nombre_cajero=usuario_cierre,
-                    monto_inicial=fondo,
-                    monto_esperado=efectivo_esperado,
-                    monto_real=contado,
-                    plataforma=plat,
-                )
-                if id_usr:
-                    with contextlib.suppress(Exception):
-                        self.modelo._ejecutar_consulta(
-                            "UPDATE usuarios SET ultima_actividad = NULL, plataforma_actual = NULL WHERE id_usuario = %s",
-                            (id_usr,),
-                            invalidar_cache=False,
-                        )
-            except Exception as ex:
-                err = str(ex)
+        return ft.Column(
+            spacing=10,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            controls=[
+                ft.Text(
+                    "CIERRE DE CAJA (CORTE CIEGO)",
+                    weight=ft.FontWeight.BOLD,
+                    size=18,
+                    color=COLOR_MARCA,
+                    text_align=ft.TextAlign.CENTER,
+                ),
+                ft.Text(
+                    "Cuenta el dinero físico en tu caja e ingrésalo abajo. El reporte detallado se envía automáticamente a administración.",
+                    size=12,
+                    color=COLOR_TEXTO_SEC,
+                    text_align=ft.TextAlign.CENTER,
+                ),
+                ft.Divider(),
+                *[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text(k, weight=ft.FontWeight.BOLD, size=13),
+                            ft.Text(v, size=13, text_align=ft.TextAlign.RIGHT),
+                        ],
+                    )
+                    for k, v in filas
+                ],
+                ft.Divider(),
+                txt_efectivo,
+                crear_boton(
+                    "FINALIZAR TURNO Y CERRAR SESIÓN",
+                    on_click=lambda _: self._procesar_cierre_caja(txt_efectivo.value, fondo_inicial),
+                    bgcolor=COLOR_ROJO,
+                    color=COLOR_BLANCO,
+                    height=46,
+                ),
+            ],
+        )
 
-            transcurrido = time.monotonic() - inicio
-            if transcurrido < 0.9:
-                time.sleep(0.9 - transcurrido)
-
-            self.cerrar_dialogo(dlg_carga)
-            self._accion_en_curso = False
-
-            if err:
-                self.mostrar_aviso(f"Error al registrar el cierre: {err}", COLOR_ROJO)
-                return
-
-            self._detener_latido_online()
-            self.modelo.ticket_actual.clear()
-            self.pagos.clear()
-            self.datos_factura = None
-            self.ultimo_comprobante = None
-            self.id_turno = None
-            self.id_usuario = None
-            self.ventas_turno_cache = None
-            self._mostrar_resultado_cierre(contado, estado_corte)
-
-        threading.Thread(target=worker, daemon=True).start()
+    def _cargar_resumen_cierre_en_hilo(self, id_turno, contenedor):
+        try:
+            resumen = self.modelo.obtener_resumen_turno_db(id_turno) or {}
+            if self.id_turno == id_turno and self.vista_actual == 4:
+                contenedor.content = self._construir_formulario_cierre(id_turno, resumen)
+                self.safe_update()
+        except Exception as exc:
+            contenedor.content = ft.Text(f"Error al cargar el resumen del turno: {exc}", color=COLOR_ROJO)
+            self.safe_update()
 
     def vista_cierre_caja(self):
         id_turno = self.id_turno
@@ -1616,73 +1768,11 @@ class AppMovil:
                 ],
             ),
         )
-
-        def pintar_formulario(resumen):
-            txt_efectivo = ft.TextField(
-                label="Efectivo físico contado ($)",
-                hint_text="Ejemplo: 500.00",
-                keyboard_type=ft.KeyboardType.NUMBER,
-                bgcolor=COLOR_BLANCO,
-            )
-
-            inicio = resumen.get("fecha_hora_inicio")
-            inicio_str = inicio.strftime("%d/%m/%Y %H:%M:%S") if hasattr(inicio, "strftime") else str(inicio or "N/D")
-            fondo_inicial = float(resumen.get("fondo_inicial") or 500.0)
-            num_ventas = int(resumen.get("num_ventas") or 0)
-
-            filas = [
-                ("Usuario / Rol:", f"{self.usuario} ({self.rol})"),
-                ("Caja / Turno:", f"{resumen.get('numero_caja', 'N/D')} (Corte #{id_turno})"),
-                ("Inicio de turno:", inicio_str),
-                ("Fondo inicial de caja:", f"${fondo_inicial:,.2f}"),
-                ("Operaciones realizadas:", f"{num_ventas} venta(s)"),
-            ]
-
-            contenedor.content = ft.Column(
-                spacing=10,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                controls=[
-                    ft.Text("CIERRE DE CAJA (CORTE CIEGO)", weight=ft.FontWeight.BOLD, size=18, color=COLOR_MARCA, text_align=ft.TextAlign.CENTER),
-                    ft.Text(
-                        "Cuenta el dinero físico en tu caja e ingrésalo abajo. El reporte detallado se envía automáticamente a administración.",
-                        size=12,
-                        color=COLOR_TEXTO_SEC,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    ft.Divider(),
-                    *[
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            controls=[
-                                ft.Text(k, weight=ft.FontWeight.BOLD, size=13),
-                                ft.Text(v, size=13, text_align=ft.TextAlign.RIGHT),
-                            ],
-                        )
-                        for k, v in filas
-                    ],
-                    ft.Divider(),
-                    txt_efectivo,
-                    crear_boton(
-                        "FINALIZAR TURNO Y CERRAR SESIÓN",
-                        on_click=lambda _: self._procesar_cierre_caja(txt_efectivo.value, fondo_inicial),
-                        bgcolor=COLOR_ROJO,
-                        color=COLOR_BLANCO,
-                        height=46,
-                    ),
-                ],
-            )
-            self.safe_update()
-
-        def worker():
-            try:
-                resumen = self.modelo.obtener_resumen_turno_db(id_turno) or {}
-                if self.id_turno == id_turno and self.vista_actual == 4:
-                    pintar_formulario(resumen)
-            except Exception as exc:
-                contenedor.content = ft.Text(f"Error al cargar el resumen del turno: {exc}", color=COLOR_ROJO)
-                self.safe_update()
-
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(
+            target=self._cargar_resumen_cierre_en_hilo,
+            args=(id_turno, contenedor),
+            daemon=True,
+        ).start()
         return contenedor
 
     def cambiar_seccion(self, indice):

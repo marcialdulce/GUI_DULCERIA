@@ -1,6 +1,6 @@
-import tkinter as tk
 import threading
-from tkinter import ttk, messagebox, simpledialog
+import tkinter as tk
+from tkinter import messagebox, simpledialog, ttk
 from vistas import estilos
 
 MSG_EXITO = "Éxito"
@@ -8,48 +8,75 @@ MSG_ERROR = "Error"
 MSG_AVISO = "Aviso"
 MSG_SOLO_UNO = "Solo puedes seleccionar 1 producto a la vez."
 
+FUENTE_BASE = "Arial"
+COLOR_BARRA = "#3A8D96"
+COLOR_MORADO = "#8E44AD"
+FILTRO_TODOS = "Todos"
+COL_PRODUCTO = "PRODUCTO"
+
 
 class PanelInventario(tk.Frame):
     def __init__(self, parent, controlador):
         super().__init__(parent, bg=estilos.FONDO)
         self.controlador = controlador
-        self.es_admin = (controlador.rol_actual == "Administrador")
+        self.es_admin = controlador.rol_actual == "Administrador"
 
-        barra = tk.Frame(self, bg="#3A8D96", height=40)
+        barra = tk.Frame(self, bg=COLOR_BARRA, height=40)
         barra.pack(fill="x", pady=(10, 4))
 
-        frame_filtros = tk.Frame(self, bg="#3A8D96")
+        frame_filtros = tk.Frame(self, bg=COLOR_BARRA)
         frame_filtros.pack(fill="x", pady=4)
 
-        tk.Label(frame_filtros, text="BUSCAR (Inicio):", bg="#3A8D96", fg="white", font=("Arial", 9, "bold")).pack(side="left", padx=10)
+        tk.Label(
+            frame_filtros, text="BUSCAR (Inicio):", bg=COLOR_BARRA, fg="white", font=(FUENTE_BASE, 9, "bold")
+        ).pack(side="left", padx=10)
         self.e_buscar = tk.Entry(frame_filtros, width=30)
         self.e_buscar.pack(side="left", padx=5, pady=4)
-        self.e_buscar.bind("<KeyRelease>", lambda e: self.notificar_filtros())
+        self.e_buscar.bind("<KeyRelease>", lambda _e: self.notificar_filtros())
 
-        tk.Label(frame_filtros, text="ESTADO:", bg="#3A8D96", fg="white", font=("Arial", 9, "bold")).pack(side="left", padx=(15, 5))
-        self.cmb_estado = ttk.Combobox(frame_filtros, values=["Todos", "AGOTADO", "BAJO", "OK"], state="readonly", width=12)
-        self.cmb_estado.set("Todos")
+        tk.Label(
+            frame_filtros, text="ESTADO:", bg=COLOR_BARRA, fg="white", font=(FUENTE_BASE, 9, "bold")
+        ).pack(side="left", padx=(15, 5))
+        self.cmb_estado = ttk.Combobox(
+            frame_filtros, values=[FILTRO_TODOS, "AGOTADO", "BAJO", "OK"], state="readonly", width=12
+        )
+        self.cmb_estado.set(FILTRO_TODOS)
         self.cmb_estado.pack(side="left", padx=5)
-        self.cmb_estado.bind("<<ComboboxSelected>>", lambda e: self.notificar_filtros())
+        self.cmb_estado.bind("<<ComboboxSelected>>", lambda _e: self.notificar_filtros())
 
         if self.es_admin:
-            tk.Button(barra, text="+ NUEVO PRODUCTO", bg="#27AE60", fg="white", relief="flat", cursor="hand2", command=self.abrir_formulario_nuevo).pack(side="left", padx=5, pady=4)
-            tk.Button(barra, text="EDITAR SELECCIONADO", bg="#2980B9", fg="white", relief="flat", cursor="hand2", command=self.editar_seleccionado).pack(side="left", padx=5, pady=4)
-            tk.Button(barra, text="ELIMINAR SELECCIONADO", bg="#C0392B", fg="white", relief="flat", cursor="hand2", command=self.eliminar_seleccionado).pack(side="left", padx=5, pady=4)
+            tk.Button(
+                barra, text="+ NUEVO PRODUCTO", bg="#27AE60", fg="white", relief="flat", cursor="hand2",
+                command=self.abrir_formulario_nuevo,
+            ).pack(side="left", padx=5, pady=4)
+            tk.Button(
+                barra, text="EDITAR SELECCIONADO", bg="#2980B9", fg="white", relief="flat", cursor="hand2",
+                command=self.editar_seleccionado,
+            ).pack(side="left", padx=5, pady=4)
+            tk.Button(
+                barra, text="ELIMINAR SELECCIONADO", bg="#C0392B", fg="white", relief="flat", cursor="hand2",
+                command=self.eliminar_seleccionado,
+            ).pack(side="left", padx=5, pady=4)
 
-        tk.Button(barra, text="REGISTRAR MERMA", bg="#E74C3C", fg="white", relief="flat", cursor="hand2", command=self.abrir_merma).pack(side="right", padx=10, pady=4)
-        tk.Button(barra, text="VER MERMAS", bg="#8E44AD", fg="white", relief="flat", cursor="hand2", command=self.ver_historial_mermas).pack(side="right", padx=(0, 6), pady=4)
+        tk.Button(
+            barra, text="REGISTRAR MERMA", bg="#E74C3C", fg="white", relief="flat", cursor="hand2",
+            command=self.abrir_merma,
+        ).pack(side="right", padx=10, pady=4)
+        tk.Button(
+            barra, text="VER MERMAS", bg=COLOR_MORADO, fg="white", relief="flat", cursor="hand2",
+            command=self.ver_historial_mermas,
+        ).pack(side="right", padx=(0, 6), pady=4)
 
-        columnas = ("SEL", "ID", "PRODUCTO", "PRECIO", "STOCK", "STOCK MÍN.", "ESTADO")
+        columnas = ("SEL", "ID", COL_PRODUCTO, "PRECIO", "STOCK", "STOCK MÍN.", "ESTADO")
         self.tabla = ttk.Treeview(self, columns=columnas, show="headings")
 
         self.tabla.heading("SEL", text="[ ]")
         self.tabla.column("SEL", width=40, anchor="center")
 
-        anchos = {"ID": 55, "PRODUCTO": 320, "PRECIO": 90, "STOCK": 80, "STOCK MÍN.": 90, "ESTADO": 95}
+        anchos = {"ID": 55, COL_PRODUCTO: 320, "PRECIO": 90, "STOCK": 80, "STOCK MÍN.": 90, "ESTADO": 95}
         for c in columnas[1:]:
             self.tabla.heading(c, text=c)
-            self.tabla.column(c, anchor="w" if c == "PRODUCTO" else "center", width=anchos[c])
+            self.tabla.column(c, anchor="w" if c == COL_PRODUCTO else "center", width=anchos[c])
 
         self.tabla.tag_configure("agotado", background="#FADBD8", foreground="#922B21")
         self.tabla.tag_configure("bajo", background="#FCF3CF", foreground="#9A7D0A")
@@ -67,7 +94,11 @@ class PanelInventario(tk.Frame):
             self.tabla.item(item, values=vals)
 
     def obtener_seleccionados(self):
-        return [self.tabla.item(i)["values"] for i in self.tabla.get_children() if self.tabla.item(i)["values"][0] == "☑"]
+        return [
+            self.tabla.item(i)["values"]
+            for i in self.tabla.get_children()
+            if self.tabla.item(i)["values"][0] == "☑"
+        ]
 
     def _validar_unico_seleccionado(self, mensaje_vacio):
         sel = self.obtener_seleccionados()
@@ -80,23 +111,49 @@ class PanelInventario(tk.Frame):
         return sel[0]
 
     def notificar_filtros(self):
-        datos = self.controlador.obtener_inventario_filtrado(self.e_buscar.get().lower(), "Todas", "Todas")
+        texto = self.e_buscar.get().lower()
         filtro_estado = self.cmb_estado.get()
 
+        if self.controlador.inventario_en_cache():
+            datos = self.controlador.obtener_inventario_filtrado(texto, "Todas", "Todas")
+            self._pintar_tabla_inventario(datos, filtro_estado)
+            return
+
+        for f in self.tabla.get_children():
+            self.tabla.delete(f)
+        self.tabla.insert("", "end", values=("", "", "Cargando inventario...", "", "", "", ""))
+
+        threading.Thread(
+            target=self._cargar_inventario_async,
+            args=(texto, filtro_estado),
+            daemon=True,
+        ).start()
+
+    def _cargar_inventario_async(self, texto, filtro_estado):
+        datos = self.controlador.obtener_inventario_filtrado(texto, "Todas", "Todas")
+        if self.winfo_exists():
+            self.after(0, lambda: self._pintar_tabla_inventario(datos, filtro_estado))
+
+    @staticmethod
+    def _clasificar_stock(stock, minimo):
+        if stock == 0:
+            return "AGOTADO", "agotado"
+        if stock <= minimo:
+            return "BAJO", "bajo"
+        return "OK", "ok"
+
+    def _pintar_tabla_inventario(self, datos, filtro_estado):
+        if not self.winfo_exists():
+            return
         for f in self.tabla.get_children():
             self.tabla.delete(f)
 
         for p in datos:
             stock = int(p["stock"])
             minimo = int(p.get("stock_minimo") or 5)
-            if stock == 0:
-                estado, tag = "AGOTADO", "agotado"
-            elif stock <= minimo:
-                estado, tag = "BAJO", "bajo"
-            else:
-                estado, tag = "OK", "ok"
+            estado, tag = self._clasificar_stock(stock, minimo)
 
-            if filtro_estado != "Todos" and estado != filtro_estado:
+            if filtro_estado != FILTRO_TODOS and estado != filtro_estado:
                 continue
 
             self.tabla.insert(
@@ -107,27 +164,27 @@ class PanelInventario(tk.Frame):
             )
 
     def abrir_merma(self):
-     item = self._validar_unico_seleccionado("Marca la casilla de 1 producto.")
-     if not item:
-         return
+        item = self._validar_unico_seleccionado("Marca la casilla de 1 producto.")
+        if not item:
+            return
 
-     id_prod, nombre = item[1], item[2]
-     cant = simpledialog.askinteger("Merma", f"¿Unidades de '{nombre}' perdidas/dañadas?", minvalue=1)
-     if not cant or cant <= 0:
-         return
-     motivo = simpledialog.askstring(
-         "Motivo de merma",
-         f"Motivo de la merma para '{nombre}':",
-         initialvalue="Producto dañado / caducado",
-     )
-     if motivo is None:
-         return
-     ok, msg = self.controlador.registrar_merma(id_prod, cant, motivo.strip() or "Merma manual")
-     if ok:
-         messagebox.showinfo(MSG_EXITO, msg)
-         self.notificar_filtros()
-     else:
-         messagebox.showerror(MSG_ERROR, msg)
+        id_prod, nombre = item[1], item[2]
+        cant = simpledialog.askinteger("Merma", f"¿Unidades de '{nombre}' perdidas/dañadas?", minvalue=1)
+        if not cant or cant <= 0:
+            return
+        motivo = simpledialog.askstring(
+            "Motivo de merma",
+            f"Motivo de la merma para '{nombre}':",
+            initialvalue="Producto dañado / caducado",
+        )
+        if motivo is None:
+            return
+        ok, msg = self.controlador.registrar_merma(id_prod, cant, motivo.strip() or "Merma manual")
+        if ok:
+            messagebox.showinfo(MSG_EXITO, msg)
+            self.notificar_filtros()
+        else:
+            messagebox.showerror(MSG_ERROR, msg)
 
     def ver_historial_mermas(self):
         modal = tk.Toplevel(self)
@@ -139,44 +196,45 @@ class PanelInventario(tk.Frame):
         tk.Label(
             modal,
             text="HISTORIAL DE MERMAS Y AJUSTES NEGATIVOS",
-            bg="#8E44AD",
+            bg=COLOR_MORADO,
             fg="white",
-            font=("Arial", 11, "bold"),
+            font=(FUENTE_BASE, 11, "bold"),
             pady=8,
         ).pack(fill="x")
 
-        cols = ("ID", "FECHA", "PRODUCTO", "MERMA", "STOCK RESULT.", "MOTIVO")
+        cols = ("ID", "FECHA", COL_PRODUCTO, "MERMA", "STOCK RESULT.", "MOTIVO")
         tabla = ttk.Treeview(modal, columns=cols, show="headings")
-        anchos = {"ID": 55, "FECHA": 140, "PRODUCTO": 220, "MERMA": 70, "STOCK RESULT.": 95, "MOTIVO": 160}
+        anchos = {"ID": 55, "FECHA": 140, COL_PRODUCTO: 220, "MERMA": 70, "STOCK RESULT.": 95, "MOTIVO": 160}
         for c in cols:
             tabla.heading(c, text=c)
-            tabla.column(c, width=anchos[c], anchor="w" if c in ("PRODUCTO", "MOTIVO") else "center")
+            tabla.column(c, width=anchos[c], anchor="w" if c in (COL_PRODUCTO, "MOTIVO") else "center")
         tabla.pack(fill="both", expand=True, padx=12, pady=10)
         tabla.insert("", "end", values=("", "", "Cargando historial de mermas...", "", "", ""))
 
-        def worker():
-            filas = self.controlador.obtener_historial_mermas()
-            if modal.winfo_exists():
-                modal.after(0, lambda: pintar(filas))
+        threading.Thread(target=self._cargar_mermas_async, args=(modal, tabla), daemon=True).start()
 
-        def pintar(filas):
-            if not modal.winfo_exists():
-                return
-            for i in tabla.get_children():
-                tabla.delete(i)
-            if not filas:
-                tabla.insert("", "end", values=("", "", "No hay mermas registradas.", "", "", ""))
-                return
-            for f in filas:
-                fh = f.get("fecha")
-                fh_txt = fh.strftime("%d/%m/%Y %H:%M") if hasattr(fh, "strftime") else str(fh or "")
-                tabla.insert(
-                    "",
-                    "end",
-                    values=(f["id"], fh_txt, f["producto"], f"-{f['unidades']}", f["stock_despues"], f["motivo"]),
-                )
+    def _cargar_mermas_async(self, modal, tabla):
+        filas = self.controlador.obtener_historial_mermas()
+        if modal.winfo_exists():
+            modal.after(0, lambda: self._pintar_historial_mermas(modal, tabla, filas))
 
-        threading.Thread(target=worker, daemon=True).start()
+    @staticmethod
+    def _pintar_historial_mermas(modal, tabla, filas):
+        if not modal.winfo_exists():
+            return
+        for i in tabla.get_children():
+            tabla.delete(i)
+        if not filas:
+            tabla.insert("", "end", values=("", "", "No hay mermas registradas.", "", "", ""))
+            return
+        for f in filas:
+            fh = f.get("fecha")
+            fh_txt = fh.strftime("%d/%m/%Y %H:%M") if hasattr(fh, "strftime") else str(fh or "")
+            tabla.insert(
+                "",
+                "end",
+                values=(f["id"], fh_txt, f["producto"], f"-{f['unidades']}", f["stock_despues"], f["motivo"]),
+            )
 
     def _producto_por_id(self, id_prod):
         return next((p for p in self.controlador.modelo.inventario if int(p["id_producto"]) == int(id_prod)), None)
@@ -254,7 +312,7 @@ class PanelInventario(tk.Frame):
         self._agregar_combo(modal, entradas, "Proveedor:", "id_proveedor", proveedores, p.get("id_proveedor"))
 
         tk.Button(
-            modal, text="GUARDAR", bg="#27AE60", fg="white", font=("Arial", 11, "bold"),
+            modal, text="GUARDAR", bg="#27AE60", fg="white", font=(FUENTE_BASE, 11, "bold"),
             command=lambda: self._procesar_guardado(modal, es_nuevo, producto, entradas),
         ).pack(pady=18, fill="x", padx=15)
 
@@ -294,4 +352,7 @@ class PanelInventario(tk.Frame):
             else:
                 messagebox.showerror(MSG_ERROR, msg)
         except ValueError:
-            messagebox.showerror("Datos inválidos", "Revisa que el precio, el stock actual y el stock mínimo sean números válidos.")
+            messagebox.showerror(
+                "Datos inválidos",
+                "Revisa que el precio, el stock actual y el stock mínimo sean números válidos.",
+            )

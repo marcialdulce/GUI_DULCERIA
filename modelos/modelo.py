@@ -1,8 +1,24 @@
+import contextlib
 import time
 from modelos.conexion import conectar_bd
 from seguridad import verificar_password
 
 SEGUNDOS_CACHE_INVENTARIO = 30
+ERR_DUPLICATE_ENTRY = "Duplicate entry"
+ERR_CONEXION_BD = "No se pudo conectar a la base de datos."
+ERR_CODIGO_OBLIGATORIO = "El código de barras es obligatorio."
+PLATAFORMA_ESCRITORIO = "Escritorio"
+ROL_CAJERO = "Cajero"
+
+
+def _a_int(dic, clave):
+    valor = dic.get(clave) if dic else None
+    return int(valor) if valor is not None else 0
+
+
+def _a_float(dic, clave):
+    valor = dic.get(clave) if dic else None
+    return float(valor) if valor is not None else 0.0
 
 
 class ModeloDulceria:
@@ -14,22 +30,16 @@ class ModeloDulceria:
         self._cache_roles = {}
 
     def _cerrar_seguro(self, conexion, cursor=None):
-     if cursor:
-         try:
-             cursor.close()
-         except Exception:
-             pass
-     if conexion:
-         try:
-             if getattr(conexion, "in_transaction", False):
-                 conexion.rollback()
-         except Exception:
-             pass
-         try:
-             conexion.close()
-         except Exception:
-             pass
-         
+        if cursor:
+            with contextlib.suppress(Exception):
+                cursor.close()
+        if conexion:
+            with contextlib.suppress(Exception):
+                if getattr(conexion, "in_transaction", False):
+                    conexion.rollback()
+            with contextlib.suppress(Exception):
+                conexion.close()
+
     def _ejecutar_consulta(
         self, query, parametros=None, fetch=False, fetchall=False, invalidar_cache=True
     ):
@@ -48,12 +58,10 @@ class ModeloDulceria:
             if invalidar_cache:
                 self.invalidar_inventario()
             return cursor.lastrowid or True
-        except Exception as e:
-            try:
+        except Exception:
+            with contextlib.suppress(Exception):
                 conexion.rollback()
-            except Exception:
-                pass
-            raise e
+            raise
         finally:
             self._cerrar_seguro(conexion, cursor)
 
@@ -77,7 +85,7 @@ class ModeloDulceria:
         resultado = self._ejecutar_consulta(
             "SELECT nombre_rol FROM roles WHERE id_rol = %s", (id_rol,), fetch=True
         )
-        rol = resultado["nombre_rol"] if resultado else "Cajero"
+        rol = resultado["nombre_rol"] if resultado else ROL_CAJERO
         self._cache_roles[id_rol] = rol
         return rol
 
@@ -129,7 +137,7 @@ class ModeloDulceria:
         monto_inicial,
         monto_esperado,
         monto_real,
-        plataforma="Escritorio",
+        plataforma=PLATAFORMA_ESCRITORIO,
         observaciones=None,
     ):
         inicial = round(float(monto_inicial or 0.0), 2)
@@ -157,7 +165,7 @@ class ModeloDulceria:
             (
                 id_corte_caja,
                 str(numero_caja or "N/D"),
-                str(nombre_cajero or "Cajero"),
+                str(nombre_cajero or ROL_CAJERO),
                 plataforma,
                 inicial,
                 esperado,
@@ -175,7 +183,7 @@ class ModeloDulceria:
                 "SELECT COUNT(*) AS total FROM notificaciones_corte WHERE leida = 0",
                 fetch=True,
             )
-            return int((fila or {}).get("total") or 0)
+            return _a_int(fila, "total")
         except Exception:
             return 0
 
@@ -199,7 +207,7 @@ class ModeloDulceria:
             )
             for f in filas:
                 for campo in ("monto_inicial", "monto_esperado", "monto_real", "diferencia"):
-                    f[campo] = round(float(f.get(campo) or 0.0), 2)
+                    f[campo] = round(_a_float(f, campo), 2)
             return filas
         except Exception:
             return []
@@ -215,10 +223,10 @@ class ModeloDulceria:
         except Exception:
             return False
 
-    def registrar_actividad_usuario(self, id_usuario, plataforma="Escritorio"):
+    def registrar_actividad_usuario(self, id_usuario, plataforma=PLATAFORMA_ESCRITORIO):
         if not id_usuario:
             return
-        try:
+        with contextlib.suppress(Exception):
             self._ejecutar_consulta(
                 """
                 UPDATE usuarios
@@ -228,8 +236,6 @@ class ModeloDulceria:
                 (plataforma, int(id_usuario)),
                 invalidar_cache=False,
             )
-        except Exception:
-            pass
 
     def obtener_usuarios_en_linea(self, ventana_segundos=90):
         try:
@@ -258,11 +264,11 @@ class ModeloDulceria:
     def crear_producto(self, datos):
         codigo = str(datos.get("codigo_barras") or "").strip()
         if not codigo:
-            return False, "El código de barras es obligatorio."
+            return False, ERR_CODIGO_OBLIGATORIO
 
         con = conectar_bd()
         if not con:
-            return False, "No se pudo conectar a la bd."
+            return False, ERR_CONEXION_BD
         cur = None
         try:
             cur = con.cursor()
@@ -294,20 +300,20 @@ class ModeloDulceria:
             return True, f"Producto creado exitosamente con stock inicial de {stock_inicial} unidades."
         except Exception as e:
             con.rollback()
-            if "Duplicate entry" in str(e):
+            if ERR_DUPLICATE_ENTRY in str(e):
                 return False, f"Ya existe un producto con el código de barras '{codigo}'."
-            return False, f"Error al crear el producto: {str(e)}"
+            return False, f"Error al crear el producto: {e}"
         finally:
             self._cerrar_seguro(con, cur)
 
     def actualizar_producto(self, id_producto, datos):
         codigo = str(datos.get("codigo_barras") or "").strip()
         if not codigo:
-            return False, "El código de barras es obligatorio."
+            return False, ERR_CODIGO_OBLIGATORIO
 
         con = conectar_bd()
         if not con:
-            return False, "No se pudo conectar a la base de datos."
+            return False, ERR_CONEXION_BD
         cur = None
         try:
             cur = con.cursor(dictionary=True)
@@ -329,33 +335,36 @@ class ModeloDulceria:
             ))
 
             if "stock_actual" in datos:
-                nuevo_stock = int(datos["stock_actual"])
-                cur.execute("""
-                    SELECT stock_resultante
-                    FROM movimientos_inventario
-                    WHERE id_producto = %s
-                    ORDER BY id_movimiento_inventario DESC
-                    LIMIT 1
-                """, (id_producto,))
-                fila = cur.fetchone()
-                stock_previo = int(fila["stock_resultante"]) if fila else 0
-                diferencia = nuevo_stock - stock_previo
-                if diferencia != 0:
-                    cur.execute("""
-                        INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, id_producto)
-                        VALUES ('ajuste', %s, %s, %s)
-                    """, (diferencia, nuevo_stock, id_producto))
+                self._ajustar_stock_cursor(cur, id_producto, int(datos["stock_actual"]))
 
             con.commit()
             self.invalidar_inventario()
             return True, "Producto y existencias actualizados exitosamente."
         except Exception as e:
             con.rollback()
-            if "Duplicate entry" in str(e):
+            if ERR_DUPLICATE_ENTRY in str(e):
                 return False, f"Ya existe otro producto con el código de barras '{codigo}'."
-            return False, f"Error al actualizar el producto: {str(e)}"
+            return False, f"Error al actualizar el producto: {e}"
         finally:
             self._cerrar_seguro(con, cur)
+
+    @staticmethod
+    def _ajustar_stock_cursor(cur, id_producto, nuevo_stock):
+        cur.execute("""
+            SELECT stock_resultante
+            FROM movimientos_inventario
+            WHERE id_producto = %s
+            ORDER BY id_movimiento_inventario DESC
+            LIMIT 1
+        """, (id_producto,))
+        fila = cur.fetchone()
+        stock_previo = _a_int(fila, "stock_resultante")
+        diferencia = nuevo_stock - stock_previo
+        if diferencia != 0:
+            cur.execute("""
+                INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, id_producto)
+                VALUES ('ajuste', %s, %s, %s)
+            """, (diferencia, nuevo_stock, id_producto))
 
     # ---------------- Catálogos ----------------
     def obtener_marcas(self):
@@ -383,7 +392,7 @@ class ModeloDulceria:
                 LIMIT 1
             """, (id_producto,))
             res = cur.fetchone()
-            stock_actual = res["stock_resultante"] if res else 0
+            stock_actual = _a_int(res, "stock_resultante")
 
             if stock_actual > 0:
                 cur.execute("""
@@ -397,7 +406,7 @@ class ModeloDulceria:
             return True, "Producto eliminado y stock ajustado a 0 correctamente."
         except Exception as e:
             con.rollback()
-            return False, f"Error al eliminar producto: {str(e)}"
+            return False, f"Error al eliminar producto: {e}"
         finally:
             self._cerrar_seguro(con, cur)
 
@@ -414,16 +423,17 @@ class ModeloDulceria:
                 LIMIT 1
             """, (id_producto,))
             res = cur.fetchone()
-            stock_actual = int(res["stock_resultante"]) if res else 0
+            stock_actual = _a_int(res, "stock_resultante")
             if cantidad > stock_actual:
                 return False, "No puedes mermar más de lo que tienes en stock."
 
             nuevo_stock = stock_actual - cantidad
+            texto_motivo = (motivo or "Merma manual").strip()
             try:
                 cur.execute("""
                     INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, observaciones, id_producto)
                     VALUES ('ajuste', %s, %s, %s, %s)
-                """, (-cantidad, nuevo_stock, (motivo or "Merma manual").strip(), id_producto))
+                """, (-cantidad, nuevo_stock, texto_motivo, id_producto))
             except Exception:
                 cur.execute("""
                     INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, id_producto)
@@ -440,34 +450,25 @@ class ModeloDulceria:
             self._cerrar_seguro(con, cur)
 
     def obtener_historial_mermas(self, limite=100):
+        base_select = """
+            SELECT mi.id_movimiento_inventario AS id,
+                   mi.fecha_hora_movimiento AS fecha,
+                   p.nombre_dulce AS producto,
+                   ABS(mi.cantidad) AS unidades,
+                   mi.stock_resultante AS stock_despues,
+                   {col_motivo} AS motivo
+            FROM movimientos_inventario mi
+            JOIN productos p ON mi.id_producto = p.id_producto
+            WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0
+            ORDER BY mi.id_movimiento_inventario DESC
+            LIMIT %s
+        """
         try:
-            return self._ejecutar_consulta("""
-                SELECT mi.id_movimiento_inventario AS id,
-                       mi.fecha_hora_movimiento AS fecha,
-                       p.nombre_dulce AS producto,
-                       ABS(mi.cantidad) AS unidades,
-                       mi.stock_resultante AS stock_despues,
-                       COALESCE(mi.observaciones, 'Merma / Ajuste negativo') AS motivo
-                FROM movimientos_inventario mi
-                JOIN productos p ON mi.id_producto = p.id_producto
-                WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0
-                ORDER BY mi.id_movimiento_inventario DESC
-                LIMIT %s
-            """, (int(limite),), fetchall=True) or []
+            query = base_select.format(col_motivo="COALESCE(mi.observaciones, 'Merma / Ajuste negativo')")
+            return self._ejecutar_consulta(query, (int(limite),), fetchall=True) or []
         except Exception:
-            return self._ejecutar_consulta("""
-                SELECT mi.id_movimiento_inventario AS id,
-                       mi.fecha_hora_movimiento AS fecha,
-                       p.nombre_dulce AS producto,
-                       ABS(mi.cantidad) AS unidades,
-                       mi.stock_resultante AS stock_despues,
-                       'Merma / Ajuste negativo' AS motivo
-                FROM movimientos_inventario mi
-                JOIN productos p ON mi.id_producto = p.id_producto
-                WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0
-                ORDER BY mi.id_movimiento_inventario DESC
-                LIMIT %s
-            """, (int(limite),), fetchall=True) or []
+            query = base_select.format(col_motivo="'Merma / Ajuste negativo'")
+            return self._ejecutar_consulta(query, (int(limite),), fetchall=True) or []
 
     # ---------------- Carrito y Cálculo con IVA Incluido ----------------
     def agregar_al_ticket(self, nombre_producto, cantidad):
@@ -551,7 +552,7 @@ class ModeloDulceria:
         """, fetchall=True) or []
         return [str(f["anio"]) for f in filas if f.get("anio")]
 
-    def obtener_reporte_ganancias(self, anio=None, mes=None, dia=None):
+    def _consultar_datos_reporte(self, anio, mes, dia):
         where_v, params_v = self._clausula_fecha("v.fecha_hora", anio, mes, dia)
         where_a, params_a = self._clausula_fecha("a.fecha_hora_apartado", anio, mes, dia)
         where_pa, params_pa = self._clausula_fecha("pa.fecha_hora", anio, mes, dia)
@@ -581,7 +582,7 @@ class ModeloDulceria:
                 GROUP BY p.id_producto, p.nombre_dulce
                 ORDER BY ingresos_totales DESC
             """, tuple(params_v))
-            lista = cur.fetchall() or []
+            lista = cur.fetchall()
 
             cur.execute(f"""
                 SELECT COUNT(*) AS num_ventas,
@@ -589,7 +590,7 @@ class ModeloDulceria:
                 FROM ventas v
                 WHERE 1=1 {where_v}
             """, tuple(params_v))
-            res_ventas = cur.fetchone() or {}
+            res_ventas = cur.fetchone()
 
             cur.execute(f"""
                 SELECT COUNT(*) AS total_apartados,
@@ -599,38 +600,49 @@ class ModeloDulceria:
                 FROM apartados a
                 WHERE 1=1 {where_a}
             """, tuple(params_a))
-            res_apartados = cur.fetchone() or {}
+            res_apartados = cur.fetchone()
 
             cur.execute(f"""
                 SELECT COALESCE(SUM(pa.monto), 0) AS cobrado_apartados
                 FROM pagos_apartados pa
                 WHERE 1=1 {where_pa}
             """, tuple(params_pa))
-            res_pagos_ap = cur.fetchone() or {}
+            res_pagos_ap = cur.fetchone()
 
             cur.execute(f"""
                 SELECT COUNT(*) AS num_facturas
                 FROM facturas f
                 WHERE 1=1 {where_f}
             """, tuple(params_f))
-            res_facturas = cur.fetchone() or {}
+            res_facturas = cur.fetchone()
 
             cur.execute(f"""
                 SELECT COALESCE(SUM(ABS(mi.cantidad)), 0) AS mermas
                 FROM movimientos_inventario mi
                 WHERE mi.tipo = 'ajuste' AND mi.cantidad < 0 {where_m}
             """, tuple(params_m))
-            res_mermas = cur.fetchone() or {}
+            res_mermas = cur.fetchone()
+
+            return {
+                "lista": lista or [],
+                "ventas": res_ventas or {},
+                "apartados": res_apartados or {},
+                "pagos_ap": res_pagos_ap or {},
+                "facturas": res_facturas or {},
+                "mermas": res_mermas or {},
+            }
         finally:
             self._cerrar_seguro(con, cur)
 
+    @staticmethod
+    def _procesar_detalle_reporte(lista):
         ingreso_total = 0.0
         costo_total = 0.0
         dulces_vendidos = 0
         for prod in lista:
-            uds = int(prod["unidades_vendidas"] or 0)
-            ing = float(prod["ingresos_totales"] or 0)
-            c_unit = float(prod["costo_unitario"] or 0)
+            uds = _a_int(prod, "unidades_vendidas")
+            ing = _a_float(prod, "ingresos_totales")
+            c_unit = _a_float(prod, "costo_unitario")
             costo_prod = round(uds * c_unit, 2)
             ganancia = round(ing - costo_prod, 2)
 
@@ -644,21 +656,33 @@ class ModeloDulceria:
             dulces_vendidos += uds
             ingreso_total += ing
             costo_total += costo_prod
+        return ingreso_total, costo_total, dulces_vendidos
+
+    def obtener_reporte_ganancias(self, anio=None, mes=None, dia=None):
+        datos = self._consultar_datos_reporte(anio, mes, dia)
+        lista = datos["lista"]
+        ingreso_total, costo_total, dulces_vendidos = self._procesar_detalle_reporte(lista)
+
+        res_ventas = datos["ventas"]
+        res_apartados = datos["apartados"]
+        res_pagos_ap = datos["pagos_ap"]
+        res_facturas = datos["facturas"]
+        res_mermas = datos["mermas"]
 
         return {
             "ingreso_total": round(ingreso_total, 2),
             "costo_total": round(costo_total, 2),
             "utilidad_bruta": round(ingreso_total - costo_total, 2),
-            "num_ventas": int(res_ventas.get("num_ventas") or 0),
-            "total_cobrado_ventas": round(float(res_ventas.get("total_con_iva") or 0), 2),
+            "num_ventas": _a_int(res_ventas, "num_ventas"),
+            "total_cobrado_ventas": round(_a_float(res_ventas, "total_con_iva"), 2),
             "dulces_vendidos": dulces_vendidos,
-            "num_apartados": int(res_apartados.get("total_apartados") or 0),
-            "apartados_pendientes": int(res_apartados.get("pendientes") or 0),
-            "apartados_liquidados": int(res_apartados.get("liquidados") or 0),
-            "apartados_cancelados": int(res_apartados.get("cancelados") or 0),
-            "ingresos_apartados": round(float(res_pagos_ap.get("cobrado_apartados") or 0), 2),
-            "num_facturas": int(res_facturas.get("num_facturas") or 0),
-            "mermas_unidades": int(res_mermas.get("mermas") or 0),
+            "num_apartados": _a_int(res_apartados, "total_apartados"),
+            "apartados_pendientes": _a_int(res_apartados, "pendientes"),
+            "apartados_liquidados": _a_int(res_apartados, "liquidados"),
+            "apartados_cancelados": _a_int(res_apartados, "cancelados"),
+            "ingresos_apartados": round(_a_float(res_pagos_ap, "cobrado_apartados"), 2),
+            "num_facturas": _a_int(res_facturas, "num_facturas"),
+            "mermas_unidades": _a_int(res_mermas, "mermas"),
             "detalle": lista,
         }
 
@@ -715,7 +739,7 @@ class ModeloDulceria:
     def recibir_pedido_proveedor(self, id_pedido):
         con = conectar_bd()
         if not con:
-            return False, "No se pudo conectar a la base de datos."
+            return False, ERR_CONEXION_BD
         cur = None
         try:
             cur = con.cursor(dictionary=True)
@@ -747,7 +771,7 @@ class ModeloDulceria:
                     FOR UPDATE
                 """, (det["id_producto"],))
                 r = cur.fetchone()
-                stock_actual = int(r["stock_resultante"]) if r else 0
+                stock_actual = _a_int(r, "stock_resultante")
                 cur.execute("""
                     INSERT INTO movimientos_inventario (tipo, cantidad, stock_resultante, id_producto, id_detalle_pedido_proveedor)
                     VALUES ('entrada', %s, %s, %s, %s)
@@ -786,7 +810,7 @@ class ModeloDulceria:
             )
             return True, "Proveedor registrado correctamente."
         except Exception as e:
-            if "Duplicate entry" in str(e):
+            if ERR_DUPLICATE_ENTRY in str(e):
                 return False, f"Ya existe un proveedor registrado con el nombre '{empresa}'."
             return False, f"Error al registrar proveedor: {e}"
 
@@ -800,7 +824,7 @@ class ModeloDulceria:
             )
             return True, "Proveedor actualizado correctamente."
         except Exception as e:
-            if "Duplicate entry" in str(e):
+            if ERR_DUPLICATE_ENTRY in str(e):
                 return False, f"Ya existe otro proveedor con el nombre '{empresa}'."
             return False, f"Error al actualizar proveedor: {e}"
 
@@ -823,50 +847,48 @@ class ModeloDulceria:
             GROUP BY a.id_apartado, a.nombre_cliente, a.fecha_entrega, a.estado, a.subtotal, a.impuesto
             ORDER BY FIELD(a.estado, 'pendiente', 'liquidado', 'cancelado'), a.fecha_entrega ASC
         """, fetchall=True) or []
-        
+
     def abrir_o_recuperar_turno(self, id_usuario, id_caja):
-     con = conectar_bd()
-     cur = None
-     try:
-         cur = con.cursor(dictionary=True, buffered=True)
-         cur.execute(
-             """SELECT id_corte_caja FROM cortes_caja
-                WHERE id_usuario = %s AND estado = 'abierto'
-                ORDER BY id_corte_caja DESC LIMIT 1""",
-             (int(id_usuario),),
-         )
-         existente = cur.fetchone()
-         if existente and existente.get("id_corte_caja"):
-             return int(existente["id_corte_caja"])
+        con = conectar_bd()
+        cur = None
+        try:
+            cur = con.cursor(dictionary=True, buffered=True)
+            cur.execute(
+                """SELECT id_corte_caja FROM cortes_caja
+                   WHERE id_usuario = %s AND estado = 'abierto'
+                   ORDER BY id_corte_caja DESC LIMIT 1""",
+                (int(id_usuario),),
+            )
+            existente = cur.fetchone()
+            if existente and existente.get("id_corte_caja"):
+                return int(existente["id_corte_caja"])
 
-         cur.execute(
-             "INSERT INTO cortes_caja (fondo_inicial, id_usuario, id_caja) VALUES (500.00, %s, %s)",
-             (int(id_usuario), int(id_caja)),
-         )
-         nuevo_id = int(cur.lastrowid or 0)
-         con.commit()
+            cur.execute(
+                "INSERT INTO cortes_caja (fondo_inicial, id_usuario, id_caja) VALUES (500.00, %s, %s)",
+                (int(id_usuario), int(id_caja)),
+            )
+            nuevo_id = int(cur.lastrowid or 0)
+            con.commit()
 
-         if nuevo_id <= 0:
-             cur.execute(
-                 """SELECT id_corte_caja FROM cortes_caja
-                    WHERE id_usuario = %s AND estado = 'abierto'
-                    ORDER BY id_corte_caja DESC LIMIT 1""",
-                 (int(id_usuario),),
-             )
-             fila = cur.fetchone()
-             nuevo_id = int(fila["id_corte_caja"]) if fila else 0
+            if nuevo_id <= 0:
+                cur.execute(
+                    """SELECT id_corte_caja FROM cortes_caja
+                       WHERE id_usuario = %s AND estado = 'abierto'
+                       ORDER BY id_corte_caja DESC LIMIT 1""",
+                    (int(id_usuario),),
+                )
+                fila = cur.fetchone()
+                nuevo_id = _a_int(fila, "id_corte_caja")
 
-         if nuevo_id <= 0:
-             raise RuntimeError("No se pudo obtener el ID del turno de caja recién creado.")
-         return nuevo_id
-     except Exception:
-         try:
-             con.rollback()
-         except Exception:
-             pass
-         raise
-     finally:
-         self._cerrar_seguro(con, cur)
+            if nuevo_id <= 0:
+                raise RuntimeError("No se pudo obtener el ID del turno de caja recién creado.")
+            return nuevo_id
+        except Exception:
+            with contextlib.suppress(Exception):
+                con.rollback()
+            raise
+        finally:
+            self._cerrar_seguro(con, cur)
 
     def validar_o_recuperar_turno_activo(self, id_turno_actual, id_usuario):
         if id_turno_actual and not isinstance(id_turno_actual, bool):
@@ -881,16 +903,14 @@ class ModeloDulceria:
         if id_usuario:
             abierto = self._ejecutar_consulta(
                 """SELECT id_corte_caja FROM cortes_caja
-                    WHERE id_usuario = %s AND estado = 'abierto'
-                    ORDER BY id_corte_caja DESC LIMIT 1""",
+                   WHERE id_usuario = %s AND estado = 'abierto'
+                   ORDER BY id_corte_caja DESC LIMIT 1""",
                 (int(id_usuario),),
                 fetch=True,
             )
             if abierto:
                 return int(abierto["id_corte_caja"])
         return None
-            
-    
 
     def obtener_resumen_turno_db(self, id_corte_caja):
         if not id_corte_caja:
@@ -913,20 +933,20 @@ class ModeloDulceria:
             WHERE cc.id_corte_caja = %s
         """, (id_corte_caja,), fetch=True) or {}
 
-        fondo = float(fila.get("fondo_inicial") or 0.0)
-        ef_v = float(fila.get("ef_v") or 0.0)
-        tj_v = float(fila.get("tj_v") or 0.0)
-        ef_a = float(fila.get("ef_a") or 0.0)
-        tj_a = float(fila.get("tj_a") or 0.0)
+        fondo = _a_float(fila, "fondo_inicial")
+        ef_v = _a_float(fila, "ef_v")
+        tj_v = _a_float(fila, "tj_v")
+        ef_a = _a_float(fila, "ef_a")
+        tj_a = _a_float(fila, "tj_a")
 
         return {
             "id_corte_caja": id_corte_caja,
             "numero_caja": fila.get("numero_caja", "N/D"),
             "fecha_hora_inicio": fila.get("fecha_hora_inicio"),
             "fondo_inicial": round(fondo, 2),
-            "num_ventas": int(fila.get("num_ventas") or 0),
-            "total_ventas": round(float(fila.get("total_ventas") or 0.0), 2),
-            "num_apartados": int(fila.get("num_apartados") or 0),
+            "num_ventas": _a_int(fila, "num_ventas"),
+            "total_ventas": round(_a_float(fila, "total_ventas"), 2),
+            "num_apartados": _a_int(fila, "num_apartados"),
             "efectivo_ventas": round(ef_v, 2),
             "tarjeta_ventas": round(tj_v, 2),
             "efectivo_apartados": round(ef_a, 2),

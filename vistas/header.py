@@ -1,6 +1,12 @@
 import tkinter as tk
-from PIL import Image, ImageTk
 from datetime import datetime
+from PIL import Image, ImageTk
+
+FUENTE_UI = "Segoe UI"
+FUENTE_BASE = "Arial"
+COLOR_FONDO = "#F9C0CB"
+COLOR_BLANCO = "#FFFFFF"
+COLOR_TEXTO_OSCURO = "#4A2E35"
 
 
 class LogoDulceriaHeader(tk.Frame):
@@ -16,7 +22,7 @@ class LogoDulceriaHeader(tk.Frame):
         *args,
         **kwargs,
     ):
-        super().__init__(parent, bg="#F9C0CB", height=96, *args, **kwargs)
+        super().__init__(parent, bg=COLOR_FONDO, height=96, *args, **kwargs)
         self.pack_propagate(False)
 
         self.usuario_activo = usuario_activo
@@ -33,7 +39,7 @@ class LogoDulceriaHeader(tk.Frame):
         for widget in self.winfo_children():
             widget.destroy()
 
-        frame_logo = tk.Frame(self, bg="#F9C0CB")
+        frame_logo = tk.Frame(self, bg=COLOR_FONDO)
         frame_logo.pack(side="left", padx=15, pady=8)
 
         try:
@@ -45,11 +51,17 @@ class LogoDulceriaHeader(tk.Frame):
             img = img.resize((ancho_deseado, alto_deseado), Image.Resampling.LANCZOS)
             self.logo_img = ImageTk.PhotoImage(img)
 
-            tk.Label(frame_logo, image=self.logo_img, bg="#F9C0CB", bd=0).pack(side="left")
+            tk.Label(frame_logo, image=self.logo_img, bg=COLOR_FONDO, bd=0).pack(side="left")
         except Exception:
-            tk.Label(frame_logo, text="🍬 Algorrico", font=("Arial", 20, "bold"), bg="#F9C0CB", fg="#8E244D").pack(side="left")
+            tk.Label(
+                frame_logo,
+                text="🍬 Algorrico",
+                font=(FUENTE_BASE, 20, "bold"),
+                bg=COLOR_FONDO,
+                fg="#8E244D",
+            ).pack(side="left")
 
-        frame_usuario = tk.Frame(self, bg="#F9C0CB")
+        frame_usuario = tk.Frame(self, bg=COLOR_FONDO)
         frame_usuario.pack(side="right", padx=15, pady=12)
 
         # A) Icono de usuario (extremo derecho)
@@ -57,20 +69,25 @@ class LogoDulceriaHeader(tk.Frame):
             user_img = Image.open(self.user_icon_path)
             user_img = user_img.resize((36, 36), Image.Resampling.LANCZOS)
             self.icon_user_img = ImageTk.PhotoImage(user_img)
-            tk.Label(frame_usuario, image=self.icon_user_img, bg="#F9C0CB").pack(side="right", padx=(10, 0))
+            tk.Label(frame_usuario, image=self.icon_user_img, bg=COLOR_FONDO).pack(side="right", padx=(10, 0))
         except Exception:
-            tk.Label(frame_usuario, text="👤", font=("Segoe UI Emoji", 20), bg="#F9C0CB").pack(side="right", padx=(10, 0))
+            tk.Label(
+                frame_usuario,
+                text="👤",
+                font=("Segoe UI Emoji", 20),
+                bg=COLOR_FONDO,
+            ).pack(side="right", padx=(10, 0))
 
         # B) Bloque vertical: Saludo arriba, Fecha y Hora completa abajo
-        frame_info = tk.Frame(frame_usuario, bg="#F9C0CB")
+        frame_info = tk.Frame(frame_usuario, bg=COLOR_FONDO)
         frame_info.pack(side="right", padx=(12, 4))
 
         self.lbl_saludo = tk.Label(
             frame_info,
             text=f"¡Hola de nuevo, {self.usuario_activo}!",
-            font=("Arial", 10, "bold"),
+            font=(FUENTE_BASE, 10, "bold"),
             fg="#000000",
-            bg="#F9C0CB",
+            bg=COLOR_FONDO,
             anchor="e",
         )
         self.lbl_saludo.pack(anchor="e")
@@ -78,9 +95,9 @@ class LogoDulceriaHeader(tk.Frame):
         self.lbl_reloj = tk.Label(
             frame_info,
             text="",
-            font=("Segoe UI", 9),
-            fg="#4A2E35",
-            bg="#F9C0CB",
+            font=(FUENTE_UI, 9),
+            fg=COLOR_TEXTO_OSCURO,
+            bg=COLOR_FONDO,
             anchor="e",
         )
         self.lbl_reloj.pack(anchor="e", pady=(2, 0))
@@ -91,10 +108,10 @@ class LogoDulceriaHeader(tk.Frame):
                 frame_usuario,
                 text="Cerrar Sesión",
                 bg="#D9534F",
-                fg="#FFFFFF",
-                font=("Arial", 8, "bold"),
+                fg=COLOR_BLANCO,
+                font=(FUENTE_BASE, 8, "bold"),
                 activebackground="#C9302C",
-                activeforeground="#FFFFFF",
+                activeforeground=COLOR_BLANCO,
                 relief="flat",
                 cursor="hand2",
                 padx=8,
@@ -103,14 +120,14 @@ class LogoDulceriaHeader(tk.Frame):
             ).pack(side="right", padx=(0, 10))
 
         # D) Controles de tiempo real para Administrador (campana + en línea)
-        self.frame_admin_rt = tk.Frame(frame_usuario, bg="#F9C0CB")
+        self.frame_admin_rt = tk.Frame(frame_usuario, bg=COLOR_FONDO)
 
         self.btn_notificaciones = tk.Button(
             self.frame_admin_rt,
             text="🔔 0",
-            bg="#FFFFFF",
-            fg="#4A2E35",
-            font=("Segoe UI", 9, "bold"),
+            bg=COLOR_BLANCO,
+            fg=COLOR_TEXTO_OSCURO,
+            font=(FUENTE_UI, 9, "bold"),
             relief="flat",
             cursor="hand2",
             padx=10,
@@ -124,7 +141,7 @@ class LogoDulceriaHeader(tk.Frame):
             text="🟢 1 en línea",
             bg="#EAFAF1",
             fg="#1E8449",
-            font=("Segoe UI", 8, "bold"),
+            font=(FUENTE_UI, 8, "bold"),
             relief="flat",
             cursor="hand2",
             padx=9,
@@ -159,17 +176,17 @@ class LogoDulceriaHeader(tk.Frame):
             self.btn_notificaciones.config(
                 text=f"🔔 {total} nuevo{'s' if total > 1 else ''}",
                 bg="#C0392B",
-                fg="#FFFFFF",
+                fg=COLOR_BLANCO,
                 activebackground="#A93226",
-                activeforeground="#FFFFFF",
+                activeforeground=COLOR_BLANCO,
             )
         else:
             self.btn_notificaciones.config(
                 text="🔔 0",
-                bg="#FFFFFF",
-                fg="#4A2E35",
+                bg=COLOR_BLANCO,
+                fg=COLOR_TEXTO_OSCURO,
                 activebackground="#F4F4F4",
-                activeforeground="#4A2E35",
+                activeforeground=COLOR_TEXTO_OSCURO,
             )
 
     def actualizar_en_linea(self, cantidad):

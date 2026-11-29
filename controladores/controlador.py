@@ -1,14 +1,41 @@
+import contextlib
 import os
 import queue
 import threading
-from tkinter import messagebox, simpledialog
 from datetime import datetime
+from tkinter import messagebox, simpledialog
 from modelos.modelo import ModeloDulceria
-from servicios.repositorio_ventas import RepositorioVentas
 from servicios.repositorio_apartados import RepositorioApartados
 from servicios.repositorio_pedidos import RepositorioPedidos
+from servicios.repositorio_ventas import RepositorioVentas
 from servicios.tareas_ventas import TareaCargarVentas, TareaExportarReporte
 from vistas.componentes_ux import ejecutar_con_carga
+
+ROL_CAJERO = "Cajero"
+ROL_ADMIN = "Administrador"
+PLATAFORMA_ESCRITORIO = "Escritorio"
+PANTALLA_LOGIN = "PantallaLogin"
+PANTALLA_MENU = "MenuPrincipal"
+
+OPCIONES_CAJERO = [
+    "PUNTO DE VENTA",
+    "COBROS Y PAGOS",
+    "TICKETS",
+    "HISTORIAL DE VENTAS",
+    "CIERRE DE CAJA",
+]
+
+OPCIONES_ADMIN = [
+    "INICIO",
+    "NUEVA VENTA",
+    "REPORTES",
+    "COBROS Y PAGOS",
+    "INVENTARIO",
+    "APARTADOS",
+    "PROVEEDORES",
+    "HISTORIAL",
+    "CIERRE DE CAJA",
+]
 
 
 class ControladorDulceria:
@@ -35,46 +62,73 @@ class ControladorDulceria:
         self._notificaciones = []
 
     # ---------------- SESIÓN Y TURNOS DE CAJA ----------------
+    def _consultar_datos_login(self, usuario, password):
+        user_data = self.modelo.validar_usuario(usuario, password)
+        if not user_data:
+            return None
+
+        rol = user_data.get("nombre_rol") or self.modelo.obtener_rol(user_data["id_rol"])
+        corte_abierto = self.modelo._ejecutar_consulta(
+            """SELECT id_corte_caja FROM cortes_caja
+               WHERE id_usuario = %s AND estado = 'abierto'
+               ORDER BY id_corte_caja DESC LIMIT 1""",
+            (user_data["id_usuario"],),
+            fetch=True,
+        )
+
+        # Precarga el inventario en segundo plano para acelerar Inicio, Ventas e Inventario
+        _ = self.modelo.inventario
+        self.modelo.registrar_actividad_usuario(user_data["id_usuario"], PLATAFORMA_ESCRITORIO)
+
+        notifs_pendientes = (
+            self.modelo.contar_notificaciones_pendientes() if rol == ROL_ADMIN else 0
+        )
+        return {
+            "user_data": user_data,
+            "rol": rol,
+            "corte_abierto": corte_abierto,
+            "notifs_pendientes": notifs_pendientes,
+        }
+
+    def _obtener_o_abrir_turno(self, user_data, usuario, rol, corte_abierto):
+        if corte_abierto:
+            return corte_abierto["id_corte_caja"]
+
+        num_caja = simpledialog.askinteger(
+            "Abrir Caja",
+            f"Hola {usuario} ({rol}).\n¿En qué número de caja vas a operar? (1-4)",
+            minvalue=1,
+            maxvalue=4,
+        )
+        if not num_caja:
+            messagebox.showwarning("Cancelado", "Debes seleccionar una caja para iniciar turno.")
+            return None
+
+        id_turno, err_turno = ejecutar_con_carga(
+            self.vista,
+            titulo="Abriendo caja",
+            mensaje=f"Registrando apertura en CAJA-0{num_caja}...",
+            tarea_fn=lambda: self.modelo.abrir_o_recuperar_turno(user_data["id_usuario"], num_caja),
+            min_segundos=0.6,
+        )
+        if err_turno is not None or not id_turno:
+            self.vista.mostrar_alerta("Error", f"No se pudo abrir la caja:\n{err_turno}", "error")
+            return None
+        return id_turno
+
     def procesar_login(self, usuario, password):
-        def _tarea_login():
-            user_data = self.modelo.validar_usuario(usuario, password)
-            if not user_data:
-                return None
-
-            rol = user_data.get("nombre_rol") or self.modelo.obtener_rol(user_data["id_rol"])
-            corte_abierto = self.modelo._ejecutar_consulta(
-                """SELECT id_corte_caja FROM cortes_caja
-                   WHERE id_usuario = %s AND estado = 'abierto'
-                   ORDER BY id_corte_caja DESC LIMIT 1""",
-                (user_data["id_usuario"],),
-                fetch=True,
-            )
-
-            # Precarga el inventario en segundo plano para acelerar Inicio, Ventas e Inventario
-            _ = self.modelo.inventario
-            self.modelo.registrar_actividad_usuario(user_data["id_usuario"], "Escritorio")
-
-            notifs_pendientes = 0
-            if rol == "Administrador":
-                notifs_pendientes = self.modelo.contar_notificaciones_pendientes()
-
-            return {
-                "user_data": user_data,
-                "rol": rol,
-                "corte_abierto": corte_abierto,
-                "notifs_pendientes": notifs_pendientes,
-            }
-
         resultado, error = ejecutar_con_carga(
             self.vista,
             titulo="Iniciando sesión",
             mensaje="Verificando credenciales y cargando catálogo...",
-            tarea_fn=_tarea_login,
+            tarea_fn=lambda: self._consultar_datos_login(usuario, password),
             min_segundos=0.8,
         )
 
         if error is not None:
-            self.vista.mostrar_alerta("Error de conexión", f"No se pudo conectar a la base de datos:\n{error}", "error")
+            self.vista.mostrar_alerta(
+                "Error de conexión", f"No se pudo conectar a la base de datos:\n{error}", "error"
+            )
             return
 
         if not resultado:
@@ -83,31 +137,9 @@ class ControladorDulceria:
 
         user_data = resultado["user_data"]
         rol = resultado["rol"]
-        corte_abierto = resultado["corte_abierto"]
-
-        if corte_abierto:
-            id_turno = corte_abierto["id_corte_caja"]
-        else:
-            num_caja = simpledialog.askinteger(
-                "Abrir Caja",
-                f"Hola {usuario} ({rol}).\n¿En qué número de caja vas a operar? (1-4)",
-                minvalue=1,
-                maxvalue=4,
-            )
-            if not num_caja:
-                messagebox.showwarning("Cancelado", "Debes seleccionar una caja para iniciar turno.")
-                return
-
-            id_turno, err_turno = ejecutar_con_carga(
-             self.vista,
-             titulo="Abriendo caja",
-             mensaje=f"Registrando apertura en CAJA-0{num_caja}...",
-             tarea_fn=lambda: self.modelo.abrir_o_recuperar_turno(user_data["id_usuario"], num_caja),
-             min_segundos=0.6,
-         )
-            if err_turno is not None or not id_turno:
-                self.vista.mostrar_alerta("Error", f"No se pudo abrir la caja:\n{err_turno}", "error")
-                return
+        id_turno = self._obtener_o_abrir_turno(user_data, usuario, rol, resultado["corte_abierto"])
+        if not id_turno:
+            return
 
         self.usuario_actual = usuario
         self.id_usuario_actual = user_data["id_usuario"]
@@ -115,37 +147,17 @@ class ControladorDulceria:
         self.inicio_sesion = datetime.now()
         self.id_turno_actual = id_turno
 
-        self.vista.pantallas["PantallaLogin"].entry_usuario.delete(0, "end")
-        self.vista.pantallas["PantallaLogin"].entry_pass.delete(0, "end")
+        self.vista.pantallas[PANTALLA_LOGIN].entry_usuario.delete(0, "end")
+        self.vista.pantallas[PANTALLA_LOGIN].entry_pass.delete(0, "end")
 
-        if self.rol_actual == "Cajero":
-            opciones = [
-                "PUNTO DE VENTA",
-                "COBROS Y PAGOS",
-                "TICKETS",
-                "HISTORIAL DE VENTAS",
-                "CIERRE DE CAJA",
-            ]
-        else:
-            opciones = [
-                "INICIO",
-                "NUEVA VENTA",
-                "REPORTES",
-                "COBROS Y PAGOS",
-                "INVENTARIO",
-                "APARTADOS",
-                "PROVEEDORES",
-                "HISTORIAL",
-                "CIERRE DE CAJA",
-            ]
-
-        self.vista.pantallas["MenuPrincipal"].configurar_acceso(
+        opciones = list(OPCIONES_CAJERO if self.rol_actual == ROL_CAJERO else OPCIONES_ADMIN)
+        self.vista.pantallas[PANTALLA_MENU].configurar_acceso(
             usuario,
             self.rol_actual,
             opciones,
             notifs_iniciales=resultado["notifs_pendientes"],
         )
-        self.vista.mostrar_pantalla("MenuPrincipal")
+        self.vista.mostrar_pantalla(PANTALLA_MENU)
 
     def obtener_resumen_cierre_caja(self):
         fin = datetime.now()
@@ -177,83 +189,99 @@ class ControladorDulceria:
             "efectivo_esperado": datos_db.get("efectivo_esperado", 500.0),
         }
 
-    def cerrar_sesion(self, efectivo_fisico=None):
-        resumen_turno = None
-        if self.id_turno_actual:
-            if efectivo_fisico is None:
-                from vistas.panel_cierre_caja import DialogoCierreCaja
-
-                resumen_turno, err_res = ejecutar_con_carga(
-                    self.vista,
-                    titulo="Preparando cierre",
-                    mensaje="Consultando resumen del turno actual...",
-                    tarea_fn=self.obtener_resumen_cierre_caja,
-                    min_segundos=0.45,
-                )
-                if err_res is not None:
-                    messagebox.showerror("Error", f"No se pudo consultar el resumen de caja:\n{err_res}")
-                    return False
-
-                dialogo = DialogoCierreCaja(self.vista, resumen_turno)
-                self.vista.wait_window(dialogo)
-                if dialogo.efectivo_confirmado is None:
-                    return False
-                efectivo_fisico = dialogo.efectivo_confirmado
-
-            id_turno = self.id_turno_actual
-            usuario_cierre = self.usuario_actual or "Usuario"
-            id_usr = self.id_usuario_actual
-
-            def _tarea_cerrar_caja():
-                datos_corte = resumen_turno or self.obtener_resumen_cierre_caja()
-                self.modelo._ejecutar_consulta(
-                    "UPDATE cortes_caja SET fecha_hora_fin=NOW(), efectivo_contado=%s, estado='cerrado' WHERE id_corte_caja=%s",
-                    (efectivo_fisico, id_turno),
-                    invalidar_cache=False,
-                )
-                self.modelo.registrar_notificacion_corte(
-                    id_corte_caja=id_turno,
-                    numero_caja=datos_corte.get("numero_caja", "N/D"),
-                    nombre_cajero=usuario_cierre,
-                    monto_inicial=datos_corte.get("fondo_inicial", 500.0),
-                    monto_esperado=datos_corte.get("efectivo_esperado", 500.0),
-                    monto_real=efectivo_fisico,
-                    plataforma="Escritorio",
-                )
-                if id_usr:
-                    try:
-                        self.modelo._ejecutar_consulta(
-                            "UPDATE usuarios SET ultima_actividad = NULL, plataforma_actual = NULL WHERE id_usuario = %s",
-                            (id_usr,),
-                            invalidar_cache=False,
-                        )
-                    except Exception:
-                        pass
-                return True
-
-            _, err_cierre = ejecutar_con_carga(
-                self.vista,
-                titulo="Realizando corte de caja",
-                mensaje="Guardando cierre de turno y enviando reporte a administración...",
-                tarea_fn=_tarea_cerrar_caja,
-                min_segundos=0.9,
+    def _desconectar_usuario_bd(self, id_usr):
+        if not id_usr:
+            return
+        with contextlib.suppress(Exception):
+            self.modelo._ejecutar_consulta(
+                "UPDATE usuarios SET ultima_actividad = NULL, plataforma_actual = NULL WHERE id_usuario = %s",
+                (id_usr,),
+                invalidar_cache=False,
             )
-            if err_cierre is not None:
-                messagebox.showerror("Error en cierre", f"No se pudo registrar el cierre de caja:\n{err_cierre}")
+
+    def _pedir_efectivo_cierre(self):
+        from vistas.panel_cierre_caja import DialogoCierreCaja
+
+        resumen_turno, err_res = ejecutar_con_carga(
+            self.vista,
+            titulo="Preparando cierre",
+            mensaje="Consultando resumen del turno actual...",
+            tarea_fn=self.obtener_resumen_cierre_caja,
+            min_segundos=0.45,
+        )
+        if err_res is not None:
+            messagebox.showerror("Error", f"No se pudo consultar el resumen de caja:\n{err_res}")
+            return None, None
+
+        dialogo = DialogoCierreCaja(self.vista, resumen_turno)
+        self.vista.wait_window(dialogo)
+        return dialogo.efectivo_confirmado, resumen_turno
+
+    def _guardar_cierre_turno_bd(self, datos):
+        datos_corte = datos["resumen_turno"] or self.obtener_resumen_cierre_caja()
+        self.modelo._ejecutar_consulta(
+            "UPDATE cortes_caja SET fecha_hora_fin=NOW(), efectivo_contado=%s, estado='cerrado' WHERE id_corte_caja=%s",
+            (datos["efectivo_fisico"], datos["id_turno"]),
+            invalidar_cache=False,
+        )
+        self.modelo.registrar_notificacion_corte(
+            id_corte_caja=datos["id_turno"],
+            numero_caja=datos_corte.get("numero_caja", "N/D"),
+            nombre_cajero=datos["usuario"],
+            monto_inicial=datos_corte.get("fondo_inicial", 500.0),
+            monto_esperado=datos_corte.get("efectivo_esperado", 500.0),
+            monto_real=datos["efectivo_fisico"],
+            plataforma=PLATAFORMA_ESCRITORIO,
+        )
+        self._desconectar_usuario_bd(datos["id_usuario"])
+        return True
+
+    def _cerrar_turno_actual(self, efectivo_fisico):
+        resumen_turno = None
+        if efectivo_fisico is None:
+            efectivo_fisico, resumen_turno = self._pedir_efectivo_cierre()
+            if efectivo_fisico is None:
                 return False
 
-            self.id_turno_actual = None
-        else:
-            self.marcar_usuario_desconectado()
+        datos_cierre = {
+            "id_turno": self.id_turno_actual,
+            "usuario": self.usuario_actual or "Usuario",
+            "id_usuario": self.id_usuario_actual,
+            "efectivo_fisico": efectivo_fisico,
+            "resumen_turno": resumen_turno,
+        }
+        _, err_cierre = ejecutar_con_carga(
+            self.vista,
+            titulo="Realizando corte de caja",
+            mensaje="Guardando cierre de turno y enviando reporte a administración...",
+            tarea_fn=lambda: self._guardar_cierre_turno_bd(datos_cierre),
+            min_segundos=0.9,
+        )
+        if err_cierre is not None:
+            messagebox.showerror("Error en cierre", f"No se pudo registrar el cierre de caja:\n{err_cierre}")
+            return False
 
+        self.id_turno_actual = None
+        return True
+
+    def _limpiar_estado_sesion(self):
         self.modelo.ticket_actual.clear()
         self.usuario_actual = None
         self.id_usuario_actual = None
         self.rol_actual = None
-        self.vista.pantallas["MenuPrincipal"].configurar_acceso("", None, [])
-        self.vista.mostrar_pantalla("PantallaLogin")
-        self.vista.pantallas["PantallaLogin"].entry_usuario.delete(0, "end")
-        self.vista.pantallas["PantallaLogin"].entry_pass.delete(0, "end")
+        self.vista.pantallas[PANTALLA_MENU].configurar_acceso("", None, [])
+        self.vista.mostrar_pantalla(PANTALLA_LOGIN)
+        self.vista.pantallas[PANTALLA_LOGIN].entry_usuario.delete(0, "end")
+        self.vista.pantallas[PANTALLA_LOGIN].entry_pass.delete(0, "end")
+
+    def cerrar_sesion(self, efectivo_fisico=None):
+        if self.id_turno_actual:
+            if not self._cerrar_turno_actual(efectivo_fisico):
+                return False
+        else:
+            self.marcar_usuario_desconectado()
+
+        self._limpiar_estado_sesion()
         return True
 
     def intentar_cerrar_aplicacion(self):
@@ -279,24 +307,16 @@ class ControladorDulceria:
 
     def registrar_actividad_escritorio(self):
         if self.id_usuario_actual:
-            self.modelo.registrar_actividad_usuario(self.id_usuario_actual, "Escritorio")
+            self.modelo.registrar_actividad_usuario(self.id_usuario_actual, PLATAFORMA_ESCRITORIO)
 
     def marcar_usuario_desconectado(self):
         if not self.id_usuario_actual:
             return
-        id_usr = self.id_usuario_actual
-
-        def _offline():
-            try:
-                self.modelo._ejecutar_consulta(
-                    "UPDATE usuarios SET ultima_actividad = NULL, plataforma_actual = NULL WHERE id_usuario = %s",
-                    (id_usr,),
-                    invalidar_cache=False,
-                )
-            except Exception:
-                pass
-
-        threading.Thread(target=_offline, daemon=True).start()
+        threading.Thread(
+            target=self._desconectar_usuario_bd,
+            args=(self.id_usuario_actual,),
+            daemon=True,
+        ).start()
 
     def obtener_usuarios_en_linea(self):
         return self.modelo.obtener_usuarios_en_linea(ventana_segundos=90)
@@ -304,9 +324,9 @@ class ControladorDulceria:
     def inventario_en_cache(self):
         return self.modelo._cache_inventario is not None
 
-    # ---------------- HISTORIAL (HILOS) ----------------
+    # ---------------- HISTORIAL Y TICKETS (HILOS) ----------------
     def obtener_tickets_visibles(self):
-        if self.rol_actual == "Cajero":
+        if self.rol_actual == ROL_CAJERO:
             return self.repo_ventas.obtener_por_turno(self.id_turno_actual, limite=200, solo_hoy=True)
         return self.repo_ventas.obtener_todas(limite=50)
 
@@ -315,7 +335,7 @@ class ControladorDulceria:
             return False
         self._cancelar_carga = threading.Event()
 
-        es_cajero = (self.rol_actual == "Cajero")
+        es_cajero = self.rol_actual == ROL_CAJERO
         filtro_usuario = self.usuario_actual if es_cajero else None
         filtro_turno = self.id_turno_actual if es_cajero else None
         fecha_efectiva = datetime.now().strftime("%Y-%m-%d") if es_cajero else fecha_filtro
@@ -333,7 +353,7 @@ class ControladorDulceria:
         self.estado_carga = {"estado": "cargando", "porcentaje": 0.0, "leidas": 0, "mensaje": ""}
         self.hilo_carga.start()
         return True
-    
+
     def cancelar_carga_ventas(self):
         if self.estado_carga["estado"] == "cargando":
             self.estado_carga["estado"] = "cancelando"
@@ -418,7 +438,7 @@ class ControladorDulceria:
     # ---------------- INVENTARIO ----------------
     def registrar_merma(self, id_producto, cantidad, motivo):
         return self.modelo.registrar_merma(id_producto, cantidad, motivo)
-    
+
     def obtener_historial_mermas(self):
         return self.modelo.obtener_historial_mermas()
 
@@ -476,11 +496,16 @@ class ControladorDulceria:
 
     # ---------------- APARTADOS ----------------
     def _asegurar_turno_valido(self):
-     turno = self.modelo.validar_o_recuperar_turno_activo(self.id_turno_actual, self.id_usuario_actual)
-     if not turno:
-         raise ValueError("No hay un turno de caja abierto válido en la base de datos. Cierra sesión y vuelve a abrir caja.")
-     self.id_turno_actual = turno
-     return turno
+        turno = self.modelo.validar_o_recuperar_turno_activo(self.id_turno_actual, self.id_usuario_actual)
+        if not turno:
+            raise ValueError(
+                "No hay un turno de caja abierto válido en la base de datos. Cierra sesión y vuelve a abrir caja."
+            )
+        self.id_turno_actual = turno
+        return turno
+
+    def obtener_lista_apartados(self):
+        return self.modelo.obtener_apartados()
 
     def registrar_apartado(self, nombre, telefono, fecha, articulos, pagos):
         try:
@@ -494,25 +519,17 @@ class ControladorDulceria:
     def liquidar_apartado(self, id_apartado, pagos):
         id_turno = self._asegurar_turno_valido()
         return self.repo_apartados.liquidar_apartado(id_apartado, pagos, id_turno)
-    
-    
-    
-    def liquidar_apartado(self, id_apartado, pagos):
-        return self.repo_apartados.liquidar_apartado(id_apartado, pagos, self.id_turno_actual)
 
     def cancelar_apartado(self, id_apartado):
         ok, msg = self.repo_apartados.cancelar_apartado(id_apartado)
         if ok:
             self.modelo.invalidar_inventario()
         return ok, msg
-    
-    def obtener_lista_apartados(self):
-        return self.modelo.obtener_apartados()
 
+    # ---------------- VENTAS Y COBROS ----------------
     def obtener_inventario_rapido(self):
         return self.modelo.inventario
 
-    # ---------------- VENTAS Y COBROS ----------------
     def procesar_cobro_avanzado(self, pagos, datos_factura):
         if not self.modelo.ticket_actual:
             return False, "Carrito vacío.", None
@@ -522,10 +539,11 @@ class ControladorDulceria:
             return False, f"Faltan ${total - total_pagado:.2f}", None
 
         try:
+            id_turno = self._asegurar_turno_valido()
             resumen_venta = self.repo_ventas.registrar(
                 self.modelo.ticket_actual,
                 pagos,
-                self.id_turno_actual,
+                id_turno,
                 datos_factura,
             )
             self.modelo.ticket_actual.clear()
@@ -578,25 +596,29 @@ class ControladorDulceria:
     def obtener_unidades(self):
         return self.modelo.obtener_unidades()
 
-    def crear_producto(self, datos):
+    @staticmethod
+    def _validar_datos_producto(datos):
         if datos.get("precio_venta", 0) <= 0:
             return False, "El precio de venta debe ser mayor a 0."
         if datos.get("stock_actual", 0) < 0:
             return False, "El stock actual no puede ser negativo."
         if not datos.get("nombre_dulce"):
             return False, "El nombre del producto no puede estar vacío."
+        return True, ""
+
+    def crear_producto(self, datos):
+        ok, msg = self._validar_datos_producto(datos)
+        if not ok:
+            return False, msg
         return self.modelo.crear_producto(datos)
 
     def actualizar_producto(self, id_producto, datos):
-        if datos.get("precio_venta", 0) <= 0:
-            return False, "El precio de venta debe ser mayor a 0."
-        if datos.get("stock_actual", 0) < 0:
-            return False, "El stock actual no puede ser negativo."
-        if not datos.get("nombre_dulce"):
-            return False, "El nombre del producto no puede estar vacío."
+        ok, msg = self._validar_datos_producto(datos)
+        if not ok:
+            return False, msg
         return self.modelo.actualizar_producto(id_producto, datos)
 
     def eliminar_producto(self, id_producto):
-        if self.rol_actual != "Administrador":
+        if self.rol_actual != ROL_ADMIN:
             return False, "Solo un administrador puede eliminar productos."
         return self.modelo.eliminar_producto(id_producto)
