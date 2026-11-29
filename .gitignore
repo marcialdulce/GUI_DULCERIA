@@ -16,3 +16,7 @@ reportes/
 tickets/
 
 config_movil.env
+
+build/
+dist/
+*.apk
