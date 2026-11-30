@@ -162,7 +162,7 @@ class PanelVentas(tk.Frame):
         self.label_total.pack(side="right")
 
         tk.Button(
-            panel_der, text="CONTINUAR A COBROS Y PAGOS (F12)", bg="#F4D03F",
+            panel_der, text="CONTINUAR A COBROS Y PAGOS ", bg="#F4D03F",
             font=(FUENTE_BASE, 10, "bold"), relief="flat", cursor="hand2",
             command=self._continuar_a_cobros,
         ).pack(fill="x", padx=15, pady=(6, 8))
